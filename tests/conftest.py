@@ -11,6 +11,7 @@ TEST_DATABASE_URL = os.environ.get(
     "postgresql+psycopg://prior_auth:prior_auth@localhost:55432/prior_auth_test",
 )
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL  # must happen before the app is imported
+os.environ["DB_LOCK_TIMEOUT_MS"] = "500"  # keeps lock-contention tests fast
 
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402

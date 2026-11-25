@@ -1,5 +1,6 @@
 """API for provider offices and the partner systems that act on their behalf."""
 
+import logging
 import uuid
 from collections.abc import Callable, Coroutine
 from datetime import date, datetime
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from app.api.common import STANDARD_ERRORS, InputModel, OutputModel, error_responses
@@ -20,8 +22,10 @@ from app.domain.submission_rules import LineDraft, SubmissionDraft
 from app.errors import validation_failed_from_pydantic
 from app.models import LineOutcome, Notification, PriorAuthRequest, RequestStatus, Role
 from app.services.attempts import AttemptLog, SubmissionContext
+from app.services.notifications import NotificationCursor, NotificationPage
 from app.services.visibility import RequestFilter
 
+logger = logging.getLogger(__name__)
 OfficeUser = Annotated[Principal, Depends(require_role(Role.PROVIDER_OFFICE))]
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 
@@ -118,6 +122,21 @@ class NotificationOut(BaseModel):
         )
 
 
+class NotificationPageOut(BaseModel):
+    notifications: list[NotificationOut]
+    next_cursor: str = Field(
+        description="Pass as `cursor` on your next poll. Store it only after you've processed "
+        "the notifications in this page, so a crash replays them rather than losing them."
+    )
+
+    @classmethod
+    def of(cls, page: NotificationPage) -> "NotificationPageOut":
+        return cls(
+            notifications=[NotificationOut.of(notification) for notification in page.notifications],
+            next_cursor=page.next_cursor.encode(),
+        )
+
+
 # --- Submission endpoint ------------------------------------------------------------------
 
 
@@ -140,8 +159,12 @@ class LogsSchemaRejections(APIRoute):
 
 
 def _log_schema_rejection(http_request: Request, exc: RequestValidationError) -> None:
-    with SessionLocal() as session:
-        office = try_principal_from_request(http_request, session)
+    try:
+        with SessionLocal() as session:
+            office = try_principal_from_request(http_request, session)
+    except SQLAlchemyError:
+        logger.exception("could not identify caller of a rejected submission")
+        return  # best effort: never let bookkeeping replace the 422 the office should get
     if office is None or office.role != Role.PROVIDER_OFFICE:
         return  # unauthenticated noise isn't a "submission that didn't go through"
     context = SubmissionContext(office, http_request.headers.get(IDEMPOTENCY_HEADER))
@@ -214,14 +237,14 @@ def get_request(request_id: uuid.UUID, office: OfficeUser, reader: Reader) -> Re
     return RequestOut.of(reader.open(office, request_id))
 
 
-@router.get("/notifications", response_model=list[NotificationOut], summary="Poll for decision notifications")
+@router.get("/notifications", response_model=NotificationPageOut, summary="Poll for decision notifications")
 def list_notifications(
     office: OfficeUser,
     outbox: Outbox,
-    after_id: Annotated[int, Query(ge=0, description="Return notifications with id greater than this.")] = 0,
+    cursor: Annotated[str | None, Query(description="`next_cursor` from your previous poll.")] = None,
     limit: Annotated[int, Query(ge=1, le=100, description="Maximum notifications to return.")] = 50,
-) -> list[NotificationOut]:
-    """Events for your practice in order. Store the last `id` you processed and pass it as
-    `after_id` next time."""
-    notifications = outbox.for_practice(office.require_practice_id(), after_id, limit)
-    return [NotificationOut.of(notification) for notification in notifications]
+) -> NotificationPageOut:
+    """Your practice's events in commit order, delivered at least once: process them, then
+    store `next_cursor`. An empty page returns the same cursor, so you can poll in a loop."""
+    page = outbox.after(office.require_practice_id(), NotificationCursor.decode(cursor), limit)
+    return NotificationPageOut.of(page)

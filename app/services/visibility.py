@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass
 
 from sqlalchemy import Select, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.auth import Principal
 from app.errors import NotFound
@@ -18,6 +18,10 @@ from app.models import PriorAuthRequest, RequestStatus, Role
 from app.services.audit import AuditAction, AuditTrail
 from app.services.conflicts import treats_member
 from app.services.paging import Page
+
+# Lists render the member and practice of every row. Loading them in one batched query each
+# (instead of lazily, one query per row) keeps a page at a constant number of round trips.
+WITH_DISPLAY_RELATIONS = (selectinload(PriorAuthRequest.member), selectinload(PriorAuthRequest.practice))
 
 
 @dataclass(frozen=True)
@@ -67,7 +71,9 @@ class RequestReader:
 
     def list(self, principal: Principal, request_filter: RequestFilter, page: Page) -> list[PriorAuthRequest]:
         query = _apply_filter(visible_requests(principal), request_filter)
-        query = query.order_by(PriorAuthRequest.submitted_at.desc(), PriorAuthRequest.id)
+        query = query.order_by(PriorAuthRequest.submitted_at.desc(), PriorAuthRequest.id).options(
+            *WITH_DISPLAY_RELATIONS
+        )
         return list(self._session.scalars(query.limit(page.limit).offset(page.offset)))
 
     def _find(self, principal: Principal, request_id: uuid.UUID) -> PriorAuthRequest:

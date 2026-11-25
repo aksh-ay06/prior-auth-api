@@ -5,9 +5,11 @@ practice, time or correlation ID. Only the errors we returned are stored, never 
 submitted body: it's PHI, and support doesn't need it to explain a rejection.
 """
 
+import logging
 import uuid
 from dataclasses import asdict, dataclass
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth import Principal
@@ -15,6 +17,8 @@ from app.clock import Clock
 from app.errors import FieldError
 from app.models import AttemptOutcome, SubmissionAttempt
 from app.request_context import correlation_id_var
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -40,9 +44,16 @@ class AttemptLog:
     def record_rejection(
         self, context: SubmissionContext, http_status: int, errors: list[FieldError]
     ) -> None:
-        """Save in its own transaction: the caller's is about to be rolled back."""
-        with self._session_factory.begin() as session:
-            session.add(self._attempt(context, AttemptOutcome.REJECTED, http_status, errors=errors))
+        """Save in its own transaction: the caller's is about to be rolled back.
+
+        Best effort: if this write fails (e.g. the database is struggling), the office must
+        still get the real rejection, not a 500 caused by our bookkeeping. The failure is
+        logged with the correlation ID so the gap in the support log is itself traceable."""
+        try:
+            with self._session_factory.begin() as session:
+                session.add(self._attempt(context, AttemptOutcome.REJECTED, http_status, errors=errors))
+        except SQLAlchemyError:
+            logger.exception("could not record rejected submission attempt")
 
     def _attempt(
         self,

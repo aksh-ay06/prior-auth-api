@@ -279,21 +279,32 @@ def test_reviewer_workload_counts_open_requests_only(client):
     ]
 
 
+def poll(client, headers=PORTLAND_OFFICE, cursor: str | None = None) -> dict:
+    query = f"?cursor={cursor}" if cursor else ""
+    return client.get(f"/v1/provider/notifications{query}", headers=headers).json()
+
+
 def test_office_is_notified_of_decisions(client):
     pa_request = claim(client, submit(client)["id"])
     decide(client, pa_request, ["approved", "denied"])
-    notifications = client.get("/v1/provider/notifications", headers=PORTLAND_OFFICE).json()
+    notifications = poll(client)["notifications"]
     assert [(n["request_id"], n["status"]) for n in notifications] == [
         (pa_request["id"], "partially_approved")
     ]
 
 
-def test_notifications_resume_after_the_last_id_seen(client):
+def test_notifications_resume_from_the_cursor(client):
     decide(client, claim(client, submit(client)["id"]), ["approved", "approved"])
-    last_id = client.get("/v1/provider/notifications", headers=PORTLAND_OFFICE).json()[-1]["id"]
-    assert client.get(f"/v1/provider/notifications?after_id={last_id}", headers=PORTLAND_OFFICE).json() == []
+    first = poll(client)
+    second = poll(client, cursor=first["next_cursor"])
+    assert second == {"notifications": [], "next_cursor": first["next_cursor"]}
 
 
 def test_offices_only_get_their_own_notifications(client):
     decide(client, claim(client, submit(client)["id"]), ["approved", "approved"])
-    assert client.get("/v1/provider/notifications", headers=HONOLULU_OFFICE).json() == []
+    assert poll(client, headers=HONOLULU_OFFICE)["notifications"] == []
+
+
+def test_a_cursor_not_issued_by_the_api_is_rejected(client):
+    response = client.get("/v1/provider/notifications?cursor=%%%", headers=PORTLAND_OFFICE)
+    assert response.status_code == 422 and error_codes(response) == [("cursor", "invalid_cursor")]

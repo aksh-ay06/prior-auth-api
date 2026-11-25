@@ -2,12 +2,33 @@ from collections.abc import Iterator
 from typing import Annotated
 
 from fastapi import Depends
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
 
-engine = create_engine(get_settings().database_url, pool_pre_ping=True)
+
+def build_engine(database_url: str) -> Engine:
+    """Every wait on the database has an upper bound (see Settings for the reasoning)."""
+    settings = get_settings()
+    server_timeouts = " ".join(
+        [
+            f"-c statement_timeout={settings.db_statement_timeout_ms}",
+            f"-c lock_timeout={settings.db_lock_timeout_ms}",
+            f"-c idle_in_transaction_session_timeout={settings.db_idle_in_transaction_timeout_ms}",
+        ]
+    )
+    return create_engine(
+        database_url,
+        pool_pre_ping=True,  # drop connections the database closed (restart, failover)
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        pool_timeout=settings.db_pool_timeout_s,
+        connect_args={"connect_timeout": settings.db_connect_timeout_s, "options": server_timeouts},
+    )
+
+
+engine = build_engine(get_settings().database_url)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 

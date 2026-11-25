@@ -15,13 +15,18 @@
 Each error code is its own class, so the full catalogue of codes is listed in this file.
 """
 
+import logging
 from dataclasses import asdict, dataclass
 
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.request_context import correlation_id_var
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -95,6 +100,31 @@ class IdempotencyKeyReused(Conflict):
     code = "idempotency_key_reused"
 
 
+class PayloadTooLarge(ApiError):
+    status_code = 413
+    code = "payload_too_large"
+
+
+class InternalError(ApiError):
+    status_code = 500
+    code = "internal_error"
+
+
+class TemporarilyUnavailable(ApiError):
+    """A dependency is down, slow or contended. Safe to retry after `Retry-After` seconds;
+    use an Idempotency-Key on submissions so a retry can never create a duplicate."""
+
+    status_code = 503
+    code = "temporarily_unavailable"
+    retry_after_seconds = 2
+
+
+# Database failures that are transient by nature: connection lost or refused, pool exhausted,
+# and (all OperationalError subclasses in psycopg) lock/statement timeouts, serialization
+# failures, deadlocks and server shutdown. Other database errors are bugs and stay 500s.
+TRANSIENT_DATABASE_ERRORS = (OperationalError, InterfaceError, PoolTimeoutError)
+
+
 def error_body(code: str, message: str, details: list[FieldError] | None = None) -> dict:
     return {
         "error": {
@@ -107,7 +137,21 @@ def error_body(code: str, message: str, details: list[FieldError] | None = None)
 
 
 async def handle_api_error(_: Request, exc: ApiError) -> JSONResponse:
-    return JSONResponse(error_body(exc.code, exc.message, exc.details), status_code=exc.status_code)
+    return error_response(exc)
+
+
+def error_response(exc: ApiError) -> JSONResponse:
+    headers = {}
+    if isinstance(exc, TemporarilyUnavailable):
+        headers["Retry-After"] = str(exc.retry_after_seconds)
+    return JSONResponse(error_body(exc.code, exc.message, exc.details), exc.status_code, headers=headers)
+
+
+async def handle_transient_database_error(_: Request, exc: Exception) -> JSONResponse:
+    logger.warning("transient database failure: %s", type(exc).__name__)
+    return error_response(
+        TemporarilyUnavailable("The service is temporarily unable to complete this request. Retry shortly.")
+    )
 
 
 async def handle_request_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:

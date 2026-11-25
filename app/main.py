@@ -1,12 +1,21 @@
-import logging
-
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api import admin, dev, member, provider, reviewer
 from app.config import get_settings
-from app.errors import ApiError, handle_api_error, handle_request_validation_error
-from app.request_context import CorrelationIdMiddleware
+from app.db import DbSession
+from app.errors import (
+    TRANSIENT_DATABASE_ERRORS,
+    ApiError,
+    handle_api_error,
+    handle_request_validation_error,
+    handle_transient_database_error,
+)
+from app.logging_config import configure_logging
+from app.middleware import RequestContextMiddleware
 
 DESCRIPTION = """
 Prior authorization requests: offices submit them, reviewers decide them, members follow them.
@@ -33,7 +42,9 @@ Every response carries an `X-Correlation-ID` header. You may send your own (1-64
 `A-Z a-z 0-9 . _ -`) to tie our records to yours. Quote it when contacting support.
 
 ## Retries
-Send an `Idempotency-Key` header when submitting. Retrying with the same key and body returns
+`503 temporarily_unavailable` means a dependency was briefly down, slow or busy: retry after
+the number of seconds in the `Retry-After` header, with backoff. Send an `Idempotency-Key`
+header when submitting. Retrying with the same key and body returns
 the original request (HTTP 200) instead of creating a duplicate; reusing a key with a
 different body returns `409 idempotency_key_reused`.
 
@@ -41,25 +52,39 @@ different body returns `409 idempotency_key_reused`.
 `pending_review` → `in_review` → `approved` | `denied` | `partially_approved`. Decisions are final.
 """
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+configure_logging()
 
 
 def create_app() -> FastAPI:
+    settings = get_settings()
     app = FastAPI(title="Prior Authorization API", version="1.0.0", description=DESCRIPTION)
-    app.add_middleware(CorrelationIdMiddleware)
+    app.add_middleware(RequestContextMiddleware, max_body_bytes=settings.max_request_body_bytes)
     app.add_exception_handler(ApiError, handle_api_error)
     app.add_exception_handler(RequestValidationError, handle_request_validation_error)
+    for error_type in TRANSIENT_DATABASE_ERRORS:
+        app.add_exception_handler(error_type, handle_transient_database_error)
 
     app.include_router(provider.router)
     app.include_router(member.router)
     app.include_router(reviewer.router)
     app.include_router(admin.router)
-    if get_settings().enable_dev_tokens:
+    if settings.enable_dev_tokens:
         app.include_router(dev.router)
 
     @app.get("/healthz", include_in_schema=False)
-    def healthz() -> dict:
+    def liveness() -> dict:
+        """The process is up. Deliberately ignores dependencies: restarting the API can't fix
+        a database outage, and failing liveness would only turn an outage into a restart loop."""
         return {"status": "ok"}
+
+    @app.get("/readyz", include_in_schema=False)
+    def readiness(session: DbSession):
+        """Can serve traffic right now. Load balancers stop routing here while it fails."""
+        try:
+            session.execute(text("SELECT 1"))
+        except SQLAlchemyError:
+            return JSONResponse({"status": "unavailable", "database": "unreachable"}, status_code=503)
+        return {"status": "ready"}
 
     return app
 

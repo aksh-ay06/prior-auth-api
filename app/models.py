@@ -6,10 +6,11 @@ from datetime import date, datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey
+from sqlalchemy import DateTime, FetchedValue, ForeignKey
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.types import UserDefinedType
 
 
 class Base(DeclarativeBase):
@@ -218,8 +219,18 @@ class SubmissionAttempt(Base):
     errors: Mapped[list[Any]]
 
 
+class TransactionId(UserDefinedType):
+    """PostgreSQL xid8: the ID of the transaction that wrote the row. Read as a decimal string."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **_) -> str:
+        return "xid8"
+
+
 class Notification(Base):
-    """Outbox of events for provider offices (polled today; webhooks could drain it later)."""
+    """Outbox of events for provider offices (polled today; webhooks could drain it later).
+    See migration 0002 for why rows carry the writing transaction's ID."""
 
     __tablename__ = "notifications"
 
@@ -229,3 +240,4 @@ class Notification(Base):
     request_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("prior_auth_requests.id"))
     event_type: Mapped[str]
     payload: Mapped[dict[str, Any]]
+    txid: Mapped[str] = mapped_column(TransactionId(), server_default=FetchedValue())

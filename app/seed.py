@@ -7,7 +7,7 @@ IDs are fixed so the README's examples work.
 import uuid
 from datetime import date
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.db import SessionLocal
@@ -50,8 +50,15 @@ USER_DR_KEALOHA = _id(1202)
 USER_ADMIN = _id(1301)
 
 
+SEED_LOCK_ID = 7_242_002
+
+
 def seed(session: Session) -> bool:
+    # Serialize concurrent seeders: without the lock, two could both see an empty database
+    # and the second would crash on duplicate keys. Released when the transaction ends.
+    session.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": SEED_LOCK_ID})
     if session.scalar(select(Practice).limit(1)) is not None:
+        session.rollback()
         return False
 
     session.add_all(

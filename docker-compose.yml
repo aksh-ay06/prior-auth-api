@@ -13,11 +13,27 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
 
-  api:
+  migrate:
     build: .
+    command: ["sh", "scripts/migrate.sh"]
     depends_on:
       db:
         condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://prior_auth:prior_auth@db:5432/prior_auth
+
+  api:
+    build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # Readiness, not liveness: "healthy" means this replica can reach the database.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    stop_grace_period: 25s
     environment:
       DATABASE_URL: postgresql+psycopg://prior_auth:prior_auth@db:5432/prior_auth
       # Local demo only: exposes GET /dev/tokens to hand out tokens for seeded users.

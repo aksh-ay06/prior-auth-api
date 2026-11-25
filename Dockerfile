@@ -11,4 +11,6 @@ RUN useradd --create-home appuser
 USER appuser
 
 EXPOSE 8000
-CMD ["sh", "scripts/start.sh"]
+# No access log from uvicorn: our middleware logs each request as JSON with its correlation
+# ID and route template (raw paths and query strings stay out of the logs).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",      "--no-access-log", "--timeout-graceful-shutdown", "20"]

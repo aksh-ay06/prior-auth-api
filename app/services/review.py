@@ -30,6 +30,7 @@ from app.models import LineOutcome, PriorAuthRequest, RequestStatus, Role, User
 from app.services.audit import AuditAction, AuditTrail
 from app.services.conflicts import ensure_reviewer_may_review, treats_member
 from app.services.notifications import NotificationOutbox
+from app.services.visibility import WITH_DISPLAY_RELATIONS
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ def queue_query(reviewer: Principal) -> Select[tuple[PriorAuthRequest]]:
             ~treats_member(reviewer.clinician_id, PriorAuthRequest.member_id),
         )
         .order_by(PriorAuthRequest.submitted_at, PriorAuthRequest.id)
+        .options(*WITH_DISPLAY_RELATIONS)
     )
 
 

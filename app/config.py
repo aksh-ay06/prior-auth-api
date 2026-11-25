@@ -1,6 +1,8 @@
 from functools import lru_cache
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import URL, make_url
 
 
 class Settings(BaseSettings):
@@ -9,6 +11,17 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str = "postgresql+psycopg://prior_auth:prior_auth@localhost:55432/prior_auth"
+
+    # Alternative to DATABASE_URL for managed databases (e.g. AWS RDS), where the host comes
+    # from infrastructure and the credentials from a secret store as separate values. When
+    # DB_HOST is set these win over DATABASE_URL, and the password needs no URL-escaping.
+    db_host: str | None = None
+    db_port: int = 5432
+    db_name: str = "prior_auth"
+    db_username: str | None = None
+    db_password: SecretStr | None = None
+    # libpq sslmode, e.g. "require" or "verify-full" for RDS (which enforces TLS by default).
+    db_sslmode: str | None = None
 
     # --- Failure budgets ------------------------------------------------------------------
     # Every wait on the database is bounded, so a slow or locked database produces a fast,
@@ -34,6 +47,24 @@ class Settings(BaseSettings):
     # Exposes GET /dev/tokens so reviewers of this project can get tokens for the seed users.
     # Must be false anywhere real.
     enable_dev_tokens: bool = False
+
+    @property
+    def sqlalchemy_url(self) -> URL:
+        """The database URL to connect with, built from DB_* parts when DB_HOST is set."""
+        if self.db_host:
+            url = URL.create(
+                "postgresql+psycopg",
+                username=self.db_username,
+                password=self.db_password.get_secret_value() if self.db_password else None,
+                host=self.db_host,
+                port=self.db_port,
+                database=self.db_name,
+            )
+        else:
+            url = make_url(self.database_url)
+        if self.db_sslmode:
+            url = url.update_query_dict({"sslmode": self.db_sslmode})
+        return url
 
 
 @lru_cache

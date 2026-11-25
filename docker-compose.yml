@@ -42,7 +42,9 @@ services:
       - "8000:8000"
 
   tests:
-    build: .
+    build:
+      context: .
+      target: test
     profiles: ["test"]
     depends_on:
       db:

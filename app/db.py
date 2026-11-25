@@ -2,13 +2,13 @@ from collections.abc import Iterator
 from typing import Annotated
 
 from fastapi import Depends
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import URL, Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
 
 
-def build_engine(database_url: str) -> Engine:
+def build_engine(database_url: str | URL) -> Engine:
     """Every wait on the database has an upper bound (see Settings for the reasoning)."""
     settings = get_settings()
     server_timeouts = " ".join(
@@ -28,7 +28,7 @@ def build_engine(database_url: str) -> Engine:
     )
 
 
-engine = build_engine(get_settings().database_url)
+engine = build_engine(get_settings().sqlalchemy_url)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 

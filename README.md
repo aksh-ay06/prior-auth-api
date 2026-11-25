@@ -2,7 +2,7 @@
 
 *A system design write-up of the service in this repository: what it does, why it's shaped this way, every assumption made along the way, and how it behaves when things go wrong.*
 
-**Stack:** Python 3.13 · FastAPI · SQLAlchemy 2 · Alembic · PostgreSQL 17 · Docker Compose
+**Stack:** Python 3.13 · FastAPI · SQLAlchemy 2 · Alembic · PostgreSQL 17 · Docker Compose · AWS (ECS Fargate, RDS, ALB)
 **Original brief:** [rgavrilov5/prior-auth-api-challenge](https://github.com/rgavrilov5/prior-auth-api-challenge)
 
 ---
@@ -10,6 +10,7 @@
 ## Contents
 
 - [Quick start](#quick-start)
+- [Running on AWS](#running-on-aws)
 - [1. The problem](#1-the-problem)
 - [2. From requirements to design drivers](#2-from-requirements-to-design-drivers)
 - [3. Architecture at a glance](#3-architecture-at-a-glance)
@@ -95,6 +96,63 @@ curl -s localhost:8000/v1/provider/notifications -H "Authorization: Bearer $OFFI
 curl -s localhost:8000/v1/member/prior-auth-requests -H "Authorization: Bearer $ALEX"
 curl -s localhost:8000/v1/admin/prior-auth-requests/<id>/audit-trail -H "Authorization: Bearer $ADMIN"
 ```
+
+---
+
+## Running on AWS
+
+`deploy/aws/` runs the same container on **ECS Fargate** behind an **Application Load Balancer**, with **RDS for PostgreSQL 17**. The whole environment is one CloudFormation template (`stack.yaml`) plus a script (`deploy.sh`) that does the steps in the right order.
+
+```bash
+# Needs the AWS CLI v2 (configured credentials), Docker and git.
+STACK_NAME=prior-auth AWS_REGION=us-east-1 deploy/aws/deploy.sh
+
+# A demo stack over synthetic data, with GET /dev/tokens enabled and access limited to your IP:
+deploy/aws/deploy.sh EnableDevTokens=true AllowedIngressCidr=203.0.113.7/32
+```
+
+The script prints the API URL at the end. The first deploy takes about 15 minutes, mostly waiting for RDS.
+
+```mermaid
+flowchart LR
+    U[Clients] -->|"HTTP, or HTTPS with CertificateArn"| ALB["ALB (public subnets)<br/>health check: /readyz"]
+    ALB --> T1["API task (Fargate)"] & T2["API task (Fargate)"]
+    MIG["migrate task (one-shot, per deploy)"] --> RDS
+    T1 & T2 -->|"TLS (sslmode=require)"| RDS[("RDS PostgreSQL 17<br/>private subnets, encrypted")]
+    SM[Secrets Manager<br/>DB credentials · JWT key] -.injected at task start.-> T1 & T2 & MIG
+    T1 & T2 & MIG -.JSON logs.-> CW[CloudWatch Logs]
+```
+
+**What `deploy.sh` does, in order:**
+
+1. Builds the `runtime` image for `linux/amd64` (so it also works from an ARM laptop), tags it with the git commit and pushes it to ECR. The repository is created on first use.
+2. Moves **only the migrate task** to the new image. On the very first deploy it creates the stack with 0 API tasks, because the schema doesn't exist yet.
+3. Runs migrations and the seed as a one-shot ECS task (`aws ecs run-task`) and **stops the deploy if that task fails**.
+4. Moves the API service to the new image. CloudFormation waits until the service is stable, and the ECS deployment circuit breaker rolls back if new tasks never pass `/readyz`.
+
+New code therefore never runs against an old schema. This is the same "migrate job, then replicas" order as in compose (§13).
+
+**How the design maps onto AWS:**
+
+| Concern | Locally (compose) | On AWS |
+|---|---|---|
+| Database connection | `DATABASE_URL` | `DB_HOST`/`DB_PORT`/`DB_NAME` from the stack; `DB_USERNAME`/`DB_PASSWORD` injected from the **RDS-managed secret**. Built into a URL by the app, so generated passwords with `@ : / # %` need no escaping |
+| TLS to the database | off | `DB_SSLMODE=require` (RDS for PostgreSQL 17 rejects unencrypted connections) |
+| JWT signing key | dev default | Generated in Secrets Manager, injected as `JWT_SECRET` |
+| Liveness (`/healthz`) | — | ECS container health check: a database outage doesn't trigger a restart loop |
+| Readiness (`/readyz`) | compose healthcheck | ALB target group health check: traffic only goes to tasks that can reach the database |
+| Graceful shutdown | 20 s drain, 25 s grace | 20 s drain, `stopTimeout` 25 s, ALB deregistration delay 30 s |
+| TLS termination | — | At the ALB; uvicorn trusts `X-Forwarded-Proto`, so redirects stay on `https` |
+| Logs | stdout | stdout → CloudWatch Logs (`/ecs/<stack>`), already one JSON object per line |
+| Network exposure | port 8000 | Only the ALB is public. Tasks accept traffic only from the ALB; the database only from the tasks |
+
+**Parameters worth knowing:** `CertificateArn` (an ACM certificate turns on HTTPS and redirects HTTP to it), `ApiDesiredCount` (default 2), `DbInstanceClass` (default `db.t4g.micro`), `DbMultiAz`, `DbDeletionProtection`, `SeedDemoData` (set to `false` to skip the synthetic users), `EnableDevTokens` (default `false`; only for a stack with synthetic data).
+
+**Cost and teardown.** The NAT gateway, ALB and RDS instance are billed hourly whether or not anyone calls the API. `aws cloudformation delete-stack --stack-name prior-auth` removes everything. The database is snapshotted first (`DeletionPolicy: Snapshot`), and the ECR repository is kept; delete both by hand if you don't need them.
+
+**Verified without deploying.** The template passes `cfn-lint`. The production image was run the way ECS runs it: against PostgreSQL 17 that accepts **only TLS connections** (as RDS does), with a password full of URL-special characters, configured through the `DB_*` variables. The migrate task succeeded and was idempotent on a second run. The API served submissions and claims. `/readyz` returned 503 while the database was down and recovered without a restart, while `/healthz` stayed 200. Redirects behind a TLS-terminating proxy kept `https`. The test suite passes in the `test` image.
+
+**Not covered by this stack**, as listed in §17: autoscaling, WAF and rate limiting, a NAT gateway per AZ or VPC endpoints, and alarms.
 
 ---
 

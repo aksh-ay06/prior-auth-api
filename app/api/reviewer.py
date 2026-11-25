@@ -6,21 +6,20 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
 
-from app.api.common import STANDARD_ERRORS, InputModel, Limit, Offset, error_responses
+from app.api.common import STANDARD_ERRORS, InputModel, OutputModel, error_responses
+from app.api.dependencies import Paging, Reader, Reviews
 from app.auth import Principal, require_role
-from app.clock import Clock, get_clock
-from app.db import get_session
+from app.db import DbSession
 from app.models import LineOutcome, PriorAuthRequest, RequestStatus, Role
-from app.services import review, visibility
-from app.services.review import LineDecision
+from app.services.review import LineDecision, queue_query
+from app.services.visibility import RequestFilter
 
 router = APIRouter(prefix="/v1/reviewer", tags=["Reviewers"], responses=STANDARD_ERRORS)
 ReviewerUser = Annotated[Principal, Depends(require_role(Role.REVIEWER))]
 
 
-class ReviewerServiceLineOut(BaseModel):
+class ReviewerServiceLineOut(OutputModel):
     id: uuid.UUID
     code: str
     code_system: str
@@ -46,32 +45,23 @@ class ReviewerRequestOut(BaseModel):
     service_lines: list[ReviewerServiceLineOut]
 
     @classmethod
-    def of(cls, r: PriorAuthRequest) -> "ReviewerRequestOut":
+    def of(cls, pa_request: PriorAuthRequest) -> "ReviewerRequestOut":
+        member = pa_request.member
         return cls(
-            id=r.id,
-            status=r.status,
-            member_number=r.member.member_number,
-            member_name=f"{r.member.first_name} {r.member.last_name}",
-            member_date_of_birth=r.member.date_of_birth,
-            practice_name=r.practice.name,
-            diagnosis_code=r.diagnosis_code,
-            date_of_service=r.date_of_service,
-            clinical_note=r.clinical_note,
-            submitted_at=r.submitted_at,
-            assigned_reviewer_user_id=r.assigned_reviewer_id,
-            assigned_at=r.assigned_at,
-            decided_at=r.decided_at,
-            service_lines=[
-                ReviewerServiceLineOut(
-                    id=l.id,
-                    code=l.code,
-                    code_system=l.code_system,
-                    units=l.units,
-                    outcome=l.outcome,
-                    denial_reason=l.denial_reason,
-                )
-                for l in r.service_lines
-            ],
+            id=pa_request.id,
+            status=pa_request.status,
+            member_number=member.member_number,
+            member_name=f"{member.first_name} {member.last_name}",
+            member_date_of_birth=member.date_of_birth,
+            practice_name=pa_request.practice.name,
+            diagnosis_code=pa_request.diagnosis_code,
+            date_of_service=pa_request.date_of_service,
+            clinical_note=pa_request.clinical_note,
+            submitted_at=pa_request.submitted_at,
+            assigned_reviewer_user_id=pa_request.assigned_reviewer_id,
+            assigned_at=pa_request.assigned_at,
+            decided_at=pa_request.decided_at,
+            service_lines=[ReviewerServiceLineOut.model_validate(line) for line in pa_request.service_lines],
         )
 
 
@@ -84,6 +74,16 @@ class QueueItemOut(BaseModel):
     practice_name: str
     procedure_codes: list[str]
 
+    @classmethod
+    def of(cls, pa_request: PriorAuthRequest) -> "QueueItemOut":
+        return cls(
+            id=pa_request.id,
+            submitted_at=pa_request.submitted_at,
+            date_of_service=pa_request.date_of_service,
+            practice_name=pa_request.practice.name,
+            procedure_codes=[line.code for line in pa_request.service_lines],
+        )
+
 
 class LineDecisionIn(InputModel):
     service_line_id: uuid.UUID
@@ -92,30 +92,19 @@ class LineDecisionIn(InputModel):
         None, max_length=4000, description="Required when outcome is `denied`; not allowed otherwise."
     )
 
+    def to_decision(self) -> LineDecision:
+        return LineDecision(self.service_line_id, self.outcome, self.denial_reason)
+
 
 class DecisionIn(InputModel):
     decisions: list[LineDecisionIn] = Field(description="Exactly one entry per procedure on the request.")
 
 
 @router.get("/queue", response_model=list[QueueItemOut], summary="Requests waiting to be picked up")
-def get_queue(
-    reviewer: ReviewerUser,
-    session: Session = Depends(get_session),
-    limit: Limit = 50,
-    offset: Offset = 0,
-) -> list[QueueItemOut]:
+def get_queue(reviewer: ReviewerUser, session: DbSession, page: Paging) -> list[QueueItemOut]:
     """Oldest first. Requests for patients you treat are never shown to you."""
-    rows = session.scalars(review.queue_query(reviewer).limit(limit).offset(offset))
-    return [
-        QueueItemOut(
-            id=r.id,
-            submitted_at=r.submitted_at,
-            date_of_service=r.date_of_service,
-            practice_name=r.practice.name,
-            procedure_codes=[l.code for l in r.service_lines],
-        )
-        for r in rows
-    ]
+    queue = session.scalars(queue_query(reviewer).limit(page.limit).offset(page.offset))
+    return [QueueItemOut.of(pa_request) for pa_request in queue]
 
 
 @router.post(
@@ -124,15 +113,11 @@ def get_queue(
     summary="Pick up the oldest request in the queue",
     responses={204: {"description": "The queue is empty."}},
 )
-def claim_next(
-    reviewer: ReviewerUser,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
-):
-    request = review.claim_next(session, reviewer, clock)
-    if request is None:
+def claim_next(reviewer: ReviewerUser, reviews: Reviews):
+    pa_request = reviews.claim_next(reviewer)
+    if pa_request is None:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
-    return ReviewerRequestOut.of(request)
+    return ReviewerRequestOut.of(pa_request)
 
 
 @router.post(
@@ -141,34 +126,20 @@ def claim_next(
     summary="Pick up a specific request",
     responses=error_responses(404, 409),
 )
-def claim(
-    request_id: uuid.UUID,
-    reviewer: ReviewerUser,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
-) -> ReviewerRequestOut:
+def claim(request_id: uuid.UUID, reviewer: ReviewerUser, reviews: Reviews) -> ReviewerRequestOut:
     """Once claimed, the request is yours until you decide it or an admin reassigns it."""
-    return ReviewerRequestOut.of(review.claim(session, reviewer, request_id, clock))
+    return ReviewerRequestOut.of(reviews.claim(reviewer, request_id))
 
 
 @router.get(
-    "/prior-auth-requests",
-    response_model=list[ReviewerRequestOut],
-    summary="Requests assigned to me",
+    "/prior-auth-requests", response_model=list[ReviewerRequestOut], summary="Requests assigned to me"
 )
 def my_requests(
-    reviewer: ReviewerUser,
-    session: Session = Depends(get_session),
-    status: RequestStatus = RequestStatus.IN_REVIEW,
-    limit: Limit = 50,
-    offset: Offset = 0,
+    reviewer: ReviewerUser, reader: Reader, page: Paging, status: RequestStatus = RequestStatus.IN_REVIEW
 ) -> list[ReviewerRequestOut]:
     """Defaults to your open work (`in_review`). Pass a decided status to see your past decisions."""
-    mine = (PriorAuthRequest.assigned_reviewer_id == reviewer.user_id,)
-    rows = visibility.list_visible_requests(
-        session, reviewer, status=status, limit=limit, offset=offset, extra_filters=mine
-    )
-    return [ReviewerRequestOut.of(r) for r in rows]
+    mine = RequestFilter(status=status, assigned_reviewer_id=reviewer.user_id)
+    return [ReviewerRequestOut.of(pa_request) for pa_request in reader.list(reviewer, mine, page)]
 
 
 @router.get(
@@ -177,14 +148,9 @@ def my_requests(
     summary="Get a request",
     responses=error_responses(404),
 )
-def get_request(
-    request_id: uuid.UUID,
-    reviewer: ReviewerUser,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
-) -> ReviewerRequestOut:
+def get_request(request_id: uuid.UUID, reviewer: ReviewerUser, reader: Reader) -> ReviewerRequestOut:
     """Visible if it's in the queue (and you don't treat the patient), assigned to you, or decided by you."""
-    return ReviewerRequestOut.of(visibility.get_visible_request(session, reviewer, request_id, clock.now()))
+    return ReviewerRequestOut.of(reader.open(reviewer, request_id))
 
 
 @router.post(
@@ -194,13 +160,9 @@ def get_request(
     responses=error_responses(404, 409, 422),
 )
 def decide(
-    request_id: uuid.UUID,
-    body: DecisionIn,
-    reviewer: ReviewerUser,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
+    request_id: uuid.UUID, body: DecisionIn, reviewer: ReviewerUser, reviews: Reviews
 ) -> ReviewerRequestOut:
     """Approve or deny each procedure; every denial needs a reason. The whole decision is
     recorded at once and is final."""
-    decisions = [LineDecision(d.service_line_id, d.outcome, d.denial_reason) for d in body.decisions]
-    return ReviewerRequestOut.of(review.decide(session, reviewer, request_id, decisions, clock))
+    decisions = [decision.to_decision() for decision in body.decisions]
+    return ReviewerRequestOut.of(reviews.decide(reviewer, request_id, decisions))

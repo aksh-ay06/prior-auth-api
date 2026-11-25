@@ -12,6 +12,7 @@
     }
 
 `code` values are stable and documented; `message` text may be reworded at any time.
+Each error code is its own class, so the full catalogue of codes is listed in this file.
 """
 
 from dataclasses import asdict, dataclass
@@ -45,8 +46,7 @@ class ValidationFailed(ApiError):
     code = "validation_failed"
 
     def __init__(self, details: list[FieldError]):
-        n = len(details)
-        problems = "1 problem" if n == 1 else f"{n} problems"
+        problems = "1 problem" if len(details) == 1 else f"{len(details)} problems"
         super().__init__(
             f"The request has {problems}. Fix each one listed in `details` and resubmit.",
             details,
@@ -69,13 +69,30 @@ class NotFound(ApiError):
 
 
 class Conflict(ApiError):
+    """The request is well-formed but clashes with the current state of the resource."""
+
     status_code = 409
     code = "conflict"
 
-    def __init__(self, message: str, code: str | None = None):
-        super().__init__(message)
-        if code:
-            self.code = code
+
+class AlreadyDecided(Conflict):
+    code = "already_decided"
+
+
+class NotClaimable(Conflict):
+    code = "not_claimable"
+
+
+class NotAssignedToYou(Conflict):
+    code = "not_assigned_to_you"
+
+
+class ReviewerConflictOfInterest(Conflict):
+    code = "reviewer_conflict_of_interest"
+
+
+class IdempotencyKeyReused(Conflict):
+    code = "idempotency_key_reused"
 
 
 def error_body(code: str, message: str, details: list[FieldError] | None = None) -> dict:
@@ -84,7 +101,7 @@ def error_body(code: str, message: str, details: list[FieldError] | None = None)
             "code": code,
             "message": message,
             "correlation_id": correlation_id_var.get(),
-            "details": [asdict(d) for d in details or []],
+            "details": [asdict(detail) for detail in details or []],
         }
     }
 
@@ -93,29 +110,23 @@ async def handle_api_error(_: Request, exc: ApiError) -> JSONResponse:
     return JSONResponse(error_body(exc.code, exc.message, exc.details), status_code=exc.status_code)
 
 
-def field_errors_from_pydantic(exc: RequestValidationError) -> list[FieldError]:
-    return [_translate_pydantic_error(e) for e in exc.errors()]
-
-
 async def handle_request_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
-    err = ValidationFailed(field_errors_from_pydantic(exc))
-    # Body validation fails before the endpoint runs, so an endpoint that must observe its
-    # own rejections (the submission endpoint logs every attempt) registers a hook instead.
-    endpoint = getattr(request.scope.get("route"), "endpoint", None)
-    hook = getattr(endpoint, "on_validation_error", None)
-    if hook is not None:
-        hook(request, err)
-    return await handle_api_error(request, err)
+    return await handle_api_error(request, validation_failed_from_pydantic(exc))
+
+
+def validation_failed_from_pydantic(exc: RequestValidationError) -> ValidationFailed:
+    return ValidationFailed([_translate_pydantic_error(error) for error in exc.errors()])
 
 
 # Pydantic's default messages are written for Python developers. Offices need plain
 # instructions, so the common cases are reworded; anything else falls back to Pydantic's text.
+_DATE_HINT = "Use a calendar date in YYYY-MM-DD format, e.g. 2026-03-15."
 _PYDANTIC_MESSAGES = {
     "missing": "This field is required.",
     "extra_forbidden": "This field is not recognized. Remove it.",
-    "date_from_datetime_parsing": "Use a calendar date in YYYY-MM-DD format, e.g. 2026-03-15.",
-    "date_parsing": "Use a calendar date in YYYY-MM-DD format, e.g. 2026-03-15.",
-    "date_type": "Use a calendar date in YYYY-MM-DD format, e.g. 2026-03-15.",
+    "date_from_datetime_parsing": _DATE_HINT,
+    "date_parsing": _DATE_HINT,
+    "date_type": _DATE_HINT,
     "int_parsing": "Must be a whole number.",
     "int_type": "Must be a whole number.",
     "int_from_float": "Must be a whole number.",
@@ -128,22 +139,21 @@ _PYDANTIC_MESSAGES = {
 }
 
 
-def _translate_pydantic_error(e: dict) -> FieldError:
-    # Pydantic locations look like ("body", "service_lines", 0, "units").
-    loc = list(e.get("loc", ()))
-    if loc and loc[0] in ("body", "query", "path", "header"):
-        loc = loc[1:]
-    field = ""
-    for part in loc:
+def _translate_pydantic_error(error: dict) -> FieldError:
+    error_type = error.get("type", "invalid")
+    message = _PYDANTIC_MESSAGES.get(error_type, error.get("msg", "Invalid value."))
+    return FieldError(_field_path(error.get("loc", ())), error_type, message)
+
+
+def _field_path(location: tuple) -> str:
+    """("body", "service_lines", 0, "units") -> "service_lines[0].units"."""
+    parts = list(location)
+    if parts and parts[0] in ("body", "query", "path", "header"):
+        parts = parts[1:]
+    path = ""
+    for part in parts:
         if isinstance(part, int):
-            field += f"[{part}]"
+            path += f"[{part}]"
         else:
-            field += f".{part}" if field else str(part)
-    err_type = e.get("type", "invalid")
-    if err_type == "value_error":
-        # Raised by our own validators: the ValueError carries a "code: message" pair.
-        raw = str(e.get("ctx", {}).get("error", e.get("msg", "")))
-        code, _, message = raw.partition(": ")
-        return FieldError(field or "body", code, message or raw)
-    message = _PYDANTIC_MESSAGES.get(err_type, e.get("msg", "Invalid value."))
-    return FieldError(field or "body", err_type, message)
+            path += f".{part}" if path else str(part)
+    return path or "body"

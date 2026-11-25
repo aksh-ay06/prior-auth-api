@@ -1,0 +1,9 @@
+line-length = 110
+target-version = "py313"
+
+[lint]
+select = ["E", "F", "I", "B", "UP", "N", "SIM"]
+ignore = [
+    "B008",  # FastAPI's Depends()/Query() in argument defaults is the framework's idiom
+    "N818",  # API errors are named after the condition they report (NotFound, AlreadyDecided)
+]

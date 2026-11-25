@@ -7,17 +7,18 @@ Rules collect *all* problems instead of stopping at the first one: offices told 
 can't tell why a submission was rejected, so we tell them everything to fix in one response.
 """
 
+import uuid
 from dataclasses import dataclass
 from datetime import date
 
 from app.domain.codes import normalize_icd10, normalize_procedure_code, procedure_code_system
-from app.errors import FieldError
+from app.errors import FieldError, ValidationFailed
 from app.models import CodeSystem
 
 MAX_SERVICE_LINES = 20
 TYPICAL_MAX_UNITS = 30  # above this is "almost always a typo" -> needs explicit confirmation
 ABSOLUTE_MAX_UNITS = 999  # above this is never legitimate
-MAX_DAYS_AHEAD_DESCRIPTION = "one year"
+MAX_YEARS_AHEAD = 1
 
 
 @dataclass(frozen=True)
@@ -49,11 +50,18 @@ class CoveragePeriod:
 class MemberFacts:
     """What the rules need to know about the member, as seen by the submitting practice.
 
-    `linked` is False both when the member doesn't exist and when they aren't linked to the
+    `member_id` is None both when the member doesn't exist and when they aren't linked to the
     practice, so a rejection never reveals whether someone is enrolled with us."""
 
-    linked: bool
+    member_id: uuid.UUID | None
     coverages: list[CoveragePeriod]
+
+    @property
+    def linked(self) -> bool:
+        return self.member_id is not None
+
+    def covered_on(self, day: date) -> bool:
+        return any(period.covers(day) for period in self.coverages)
 
 
 @dataclass(frozen=True)
@@ -64,70 +72,73 @@ class NormalizedLine:
 
 
 @dataclass(frozen=True)
-class NormalizedSubmission:
+class AcceptedSubmission:
+    """A submission that passed every rule, in canonical form."""
+
+    member_id: uuid.UUID
     diagnosis_code: str
     lines: list[NormalizedLine]
 
 
 def latest_allowed_date_of_service(today: date) -> date:
-    """Same calendar day next year (Feb 29 -> Feb 28)."""
+    """Same calendar day MAX_YEARS_AHEAD years later (Feb 29 -> Feb 28)."""
+    year = today.year + MAX_YEARS_AHEAD
     try:
-        return today.replace(year=today.year + 1)
+        return today.replace(year=year)
     except ValueError:
-        return today.replace(year=today.year + 1, day=28)
+        return today.replace(year=year, day=28)
 
 
-def check_submission(
-    draft: SubmissionDraft, today: date, member: MemberFacts
-) -> tuple[NormalizedSubmission | None, list[FieldError]]:
-    """Validate a draft. `today` is the submitting practice's local date.
+def check_submission(draft: SubmissionDraft, today: date, member: MemberFacts) -> AcceptedSubmission:
+    """Validate a draft against every rule. `today` is the submitting practice's local date.
 
-    Returns the normalized submission if there are no errors, else (None, errors)."""
-    errors: list[FieldError] = []
-
-    if not member.linked:
-        errors.append(
-            FieldError(
-                "member_number",
-                "member_not_linked_to_practice",
-                f"No member with number '{draft.member_number}' is linked to your practice. "
-                "Check the number on the member's insurance card. If it is correct, the patient "
-                "needs to be linked to your practice before you can submit for them.",
-            )
-        )
-
-    diagnosis = normalize_icd10(draft.diagnosis_code)
-    if diagnosis is None:
-        errors.append(
-            FieldError(
-                "diagnosis_code",
-                "invalid_icd10_code",
-                f"'{draft.diagnosis_code}' is not a valid ICD-10-CM code. Expected a letter, two "
-                "characters, and optionally a dot plus up to 4 more, e.g. M17.11.",
-            )
-        )
-
-    errors.extend(_check_date_of_service(draft.date_of_service, today))
-
-    if member.linked and today <= draft.date_of_service and not any(
-        c.covers(draft.date_of_service) for c in member.coverages
-    ):
-        errors.append(
-            FieldError(
-                "date_of_service",
-                "no_active_coverage",
-                f"The member does not have active coverage on {draft.date_of_service.isoformat()}. "
-                "Verify the member's eligibility and the planned date of service.",
-            )
-        )
-
-    lines, line_errors = _check_service_lines(draft.service_lines)
-    errors.extend(line_errors)
-
+    Raises ValidationFailed listing every problem found."""
+    errors = [
+        *_check_member(draft, member),
+        *_check_diagnosis(draft.diagnosis_code),
+        *_check_date_of_service(draft.date_of_service, today),
+        *_check_coverage(draft.date_of_service, today, member),
+        *_check_service_lines(draft.service_lines),
+    ]
     if errors:
-        return None, errors
-    assert diagnosis is not None
-    return NormalizedSubmission(diagnosis_code=diagnosis, lines=lines), []
+        raise ValidationFailed(errors)
+    return AcceptedSubmission(
+        member_id=member.member_id,
+        diagnosis_code=normalize_icd10(draft.diagnosis_code),
+        lines=[_normalize_line(line) for line in draft.service_lines],
+    )
+
+
+def _normalize_line(draft: LineDraft) -> NormalizedLine:
+    code = normalize_procedure_code(draft.code)
+    return NormalizedLine(code=code, code_system=procedure_code_system(code), units=draft.units)
+
+
+def _check_member(draft: SubmissionDraft, member: MemberFacts) -> list[FieldError]:
+    if member.linked:
+        return []
+    return [
+        FieldError(
+            "member_number",
+            "member_not_linked_to_practice",
+            f"No member with number '{draft.member_number}' is linked to your practice. "
+            "Check the number on the member's insurance card. If it is correct, the patient "
+            "needs to be linked to your practice before you can submit for them.",
+        )
+    ]
+
+
+def _check_diagnosis(diagnosis_code: str) -> list[FieldError]:
+    if normalize_icd10(diagnosis_code) is not None:
+        return []
+    return [
+        FieldError(
+            "diagnosis_code",
+            "invalid_icd10_code",
+            f"'{diagnosis_code}' is not a valid ICD-10-CM code. Expected a letter, two "
+            "characters, and optionally a dot plus up to 4 more, e.g. M17.11.",
+        )
+    ]
 
 
 def _check_date_of_service(dos: date, today: date) -> list[FieldError]:
@@ -143,69 +154,87 @@ def _check_date_of_service(dos: date, today: date) -> list[FieldError]:
         ]
     latest = latest_allowed_date_of_service(today)
     if dos > latest:
+        years = "1 year" if MAX_YEARS_AHEAD == 1 else f"{MAX_YEARS_AHEAD} years"
         return [
             FieldError(
                 "date_of_service",
                 "date_of_service_too_far_ahead",
-                f"The date of service {dos.isoformat()} is more than {MAX_DAYS_AHEAD_DESCRIPTION} "
-                f"out. The latest date accepted today is {latest.isoformat()}.",
+                f"The date of service {dos.isoformat()} is more than {years} out. "
+                f"The latest date accepted today is {latest.isoformat()}.",
             )
         ]
     return []
 
 
-def _check_service_lines(drafts: list[LineDraft]) -> tuple[list[NormalizedLine], list[FieldError]]:
-    errors: list[FieldError] = []
-    if not drafts:
-        errors.append(
+def _check_coverage(dos: date, today: date, member: MemberFacts) -> list[FieldError]:
+    # Only meaningful for a known member and a date we'd otherwise accept; anything else
+    # already has its own error, and a second one would mislead.
+    if not member.linked or dos < today or member.covered_on(dos):
+        return []
+    return [
+        FieldError(
+            "date_of_service",
+            "no_active_coverage",
+            f"The member does not have active coverage on {dos.isoformat()}. "
+            "Verify the member's eligibility and the planned date of service.",
+        )
+    ]
+
+
+def _check_service_lines(drafts: list[LineDraft]) -> list[FieldError]:
+    errors = _check_line_count(len(drafts))
+    first_index_by_code: dict[str, int] = {}
+    for index, draft in enumerate(drafts):
+        path = f"service_lines[{index}]"
+        code = normalize_procedure_code(draft.code)
+        if procedure_code_system(code) is None:
+            errors.append(_invalid_code_error(path, draft.code))
+        elif code in first_index_by_code:
+            errors.append(_duplicate_code_error(path, code, first_index_by_code[code]))
+        else:
+            first_index_by_code[code] = index
+        errors.extend(_check_units(path, draft))
+    return errors
+
+
+def _check_line_count(count: int) -> list[FieldError]:
+    if count == 0:
+        return [
             FieldError(
                 "service_lines",
                 "no_service_lines",
                 "Include at least one procedure (a CPT or HCPCS code with a number of units).",
             )
-        )
-    if len(drafts) > MAX_SERVICE_LINES:
-        errors.append(
+        ]
+    if count > MAX_SERVICE_LINES:
+        return [
             FieldError(
                 "service_lines",
                 "too_many_service_lines",
                 f"A request can include at most {MAX_SERVICE_LINES} procedures; this one has "
-                f"{len(drafts)}. Split it into multiple requests.",
+                f"{count}. Split it into multiple requests.",
             )
-        )
+        ]
+    return []
 
-    lines: list[NormalizedLine] = []
-    first_index_by_code: dict[str, int] = {}
-    for i, draft in enumerate(drafts):
-        path = f"service_lines[{i}]"
-        code = normalize_procedure_code(draft.code)
-        system = procedure_code_system(code)
-        if system is None:
-            errors.append(
-                FieldError(
-                    f"{path}.code",
-                    "invalid_procedure_code",
-                    f"'{draft.code}' is not a valid CPT or HCPCS code. CPT codes are 5 characters "
-                    "(e.g. 27447, or 4 digits plus F/T/U); HCPCS Level II codes are a letter A-V "
-                    "followed by 4 digits (e.g. E0601).",
-                )
-            )
-        elif code in first_index_by_code:
-            errors.append(
-                FieldError(
-                    f"{path}.code",
-                    "duplicate_procedure_code",
-                    f"Code {code} is already listed at service_lines[{first_index_by_code[code]}]. "
-                    "List each code once and put the total in `units`.",
-                )
-            )
-        else:
-            first_index_by_code[code] = i
 
-        errors.extend(_check_units(path, draft))
-        if system is not None:
-            lines.append(NormalizedLine(code=code, code_system=system, units=draft.units))
-    return lines, errors
+def _invalid_code_error(path: str, raw_code: str) -> FieldError:
+    return FieldError(
+        f"{path}.code",
+        "invalid_procedure_code",
+        f"'{raw_code}' is not a valid CPT or HCPCS code. CPT codes are 5 characters "
+        "(e.g. 27447, or 4 digits plus F/T/U); HCPCS Level II codes are a letter A-V "
+        "followed by 4 digits (e.g. E0601).",
+    )
+
+
+def _duplicate_code_error(path: str, code: str, first_index: int) -> FieldError:
+    return FieldError(
+        f"{path}.code",
+        "duplicate_procedure_code",
+        f"Code {code} is already listed at service_lines[{first_index}]. "
+        "List each code once and put the total in `units`.",
+    )
 
 
 def _check_units(path: str, draft: LineDraft) -> list[FieldError]:

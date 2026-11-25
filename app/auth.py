@@ -1,7 +1,7 @@
 """Caller identity.
 
 The identity service issues each caller a token carrying their user ID (`sub`) and `role`.
-Here that service is faked with HS256 JWTs (see app/dev_tokens.py). Everything downstream
+Here that service is faked with HS256 JWTs (see app/api/dev.py). Everything downstream
 depends only on `Principal`, so swapping in real token verification touches this file alone.
 """
 
@@ -15,7 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db import get_session
+from app.db import DbSession
 from app.errors import Forbidden, Unauthenticated
 from app.models import Role, User
 
@@ -27,6 +27,11 @@ class Principal:
     member_id: uuid.UUID | None = None
     practice_id: uuid.UUID | None = None
     clinician_id: uuid.UUID | None = None
+
+    def require_practice_id(self) -> uuid.UUID:
+        if self.practice_id is None:
+            raise Forbidden("This user is not linked to a provider practice.")
+        return self.practice_id
 
 
 _bearer = HTTPBearer(auto_error=False, description="Token from the identity service.")
@@ -70,18 +75,17 @@ def load_principal(session: Session, token: str) -> Principal:
 
 
 def get_principal(
+    session: DbSession,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-    session: Session = Depends(get_session),
 ) -> Principal:
     if credentials is None:
         raise Unauthenticated("Send an `Authorization: Bearer <token>` header.")
     return load_principal(session, credentials.credentials)
 
 
-def try_principal_from_request(request: Request, session: Session) -> Principal | None:
-    """Best-effort identification for logging paths that run outside dependency injection."""
-    header = request.headers.get("authorization", "")
-    scheme, _, token = header.partition(" ")
+def try_principal_from_request(http_request: Request, session: Session) -> Principal | None:
+    """Best-effort identification for code that runs outside dependency injection."""
+    scheme, _, token = http_request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token:
         return None
     try:

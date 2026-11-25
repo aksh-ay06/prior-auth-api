@@ -11,6 +11,9 @@ NURSE = auth(s.USER_NURSE_CHEN, Role.REVIEWER)
 DR_KEALOHA = auth(s.USER_DR_KEALOHA, Role.REVIEWER)  # treats patients at the Honolulu practice
 ADMIN = auth(s.USER_ADMIN, Role.ADMIN)
 
+SUBMISSIONS = "/v1/provider/prior-auth-requests"
+DEFAULT_DENIAL_REASON = "Not medically necessary per policy 12.3."
+
 
 def submission(**overrides) -> dict:
     body = {
@@ -20,37 +23,34 @@ def submission(**overrides) -> dict:
         "service_lines": [{"code": "27447", "units": 1}, {"code": "E0601", "units": 2}],
         "clinical_note": "Failed 6 months of conservative therapy.",
     }
-    body.update(overrides)
-    return body
+    return body | overrides
 
 
 def submit(client, headers=PORTLAND_OFFICE, **overrides) -> dict:
-    r = client.post("/v1/provider/prior-auth-requests", json=submission(**overrides), headers=headers)
-    assert r.status_code == 201, r.text
-    return r.json()
+    response = client.post(SUBMISSIONS, json=submission(**overrides), headers=headers)
+    assert response.status_code == 201, response.text
+    return response.json()
 
 
 def claim(client, request_id, headers=NURSE) -> dict:
-    r = client.post(f"/v1/reviewer/prior-auth-requests/{request_id}/claim", headers=headers)
-    assert r.status_code == 200, r.text
-    return r.json()
+    response = client.post(f"/v1/reviewer/prior-auth-requests/{request_id}/claim", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
-def decide(client, request: dict, outcomes: list[str], headers=NURSE):
-    decisions = [
-        {
-            "service_line_id": line["id"],
-            "outcome": outcome,
-            **({"denial_reason": "Not medically necessary per policy 12.3."} if outcome == "denied" else {}),
-        }
-        for line, outcome in zip(request["service_lines"], outcomes, strict=True)
-    ]
+def decide(client, pa_request: dict, outcomes: list[str], headers=NURSE, denial_reason=DEFAULT_DENIAL_REASON):
+    decisions = []
+    for line, outcome in zip(pa_request["service_lines"], outcomes, strict=True):
+        decision = {"service_line_id": line["id"], "outcome": outcome}
+        if outcome == "denied":
+            decision["denial_reason"] = denial_reason
+        decisions.append(decision)
     return client.post(
-        f"/v1/reviewer/prior-auth-requests/{request['id']}/decision",
+        f"/v1/reviewer/prior-auth-requests/{pa_request['id']}/decision",
         json={"decisions": decisions},
         headers=headers,
     )
 
 
 def error_codes(response) -> list[tuple[str, str]]:
-    return [(d["field"], d["code"]) for d in response.json()["error"]["details"]]
+    return [(detail["field"], detail["code"]) for detail in response.json()["error"]["details"]]

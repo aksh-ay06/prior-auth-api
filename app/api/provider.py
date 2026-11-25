@@ -1,29 +1,29 @@
 """API for provider offices and the partner systems that act on their behalf."""
 
 import uuid
+from collections.abc import Callable, Coroutine
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from app.api.common import STANDARD_ERRORS, InputModel, Limit, Offset, error_responses
+from app.api.common import STANDARD_ERRORS, InputModel, OutputModel, error_responses
+from app.api.dependencies import Outbox, Paging, Reader, Submissions
 from app.auth import Principal, require_role, try_principal_from_request
-from app.clock import Clock, get_clock
-from app.db import SessionLocal, get_session
+from app.clock import get_clock
+from app.db import SessionLocal
 from app.domain.submission_rules import LineDraft, SubmissionDraft
-from app.errors import ValidationFailed
+from app.errors import validation_failed_from_pydantic
 from app.models import LineOutcome, Notification, PriorAuthRequest, RequestStatus, Role
-from app.services import submissions, visibility
+from app.services.attempts import AttemptLog, SubmissionContext
+from app.services.visibility import RequestFilter
 
-router = APIRouter(
-    prefix="/v1/provider",
-    tags=["Provider offices"],
-    responses=STANDARD_ERRORS,
-)
 OfficeUser = Annotated[Principal, Depends(require_role(Role.PROVIDER_OFFICE))]
+IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 
 # --- Schemas ------------------------------------------------------------------------------
@@ -58,12 +58,14 @@ class SubmissionIn(InputModel):
             member_number=self.member_number,
             diagnosis_code=self.diagnosis_code,
             date_of_service=self.date_of_service,
-            service_lines=[LineDraft(l.code, l.units, l.confirm_high_units) for l in self.service_lines],
+            service_lines=[
+                LineDraft(line.code, line.units, line.confirm_high_units) for line in self.service_lines
+            ],
             clinical_note=self.clinical_note,
         )
 
 
-class ServiceLineOut(BaseModel):
+class ServiceLineOut(OutputModel):
     id: uuid.UUID
     code: str
     code_system: str
@@ -84,27 +86,17 @@ class RequestOut(BaseModel):
     service_lines: list[ServiceLineOut]
 
     @classmethod
-    def of(cls, r: PriorAuthRequest) -> "RequestOut":
+    def of(cls, pa_request: PriorAuthRequest) -> "RequestOut":
         return cls(
-            id=r.id,
-            status=r.status,
-            member_number=r.member.member_number,
-            diagnosis_code=r.diagnosis_code,
-            date_of_service=r.date_of_service,
-            clinical_note=r.clinical_note,
-            submitted_at=r.submitted_at,
-            decided_at=r.decided_at,
-            service_lines=[
-                ServiceLineOut(
-                    id=l.id,
-                    code=l.code,
-                    code_system=l.code_system,
-                    units=l.units,
-                    outcome=l.outcome,
-                    denial_reason=l.denial_reason,
-                )
-                for l in r.service_lines
-            ],
+            id=pa_request.id,
+            status=pa_request.status,
+            member_number=pa_request.member.member_number,
+            diagnosis_code=pa_request.diagnosis_code,
+            date_of_service=pa_request.date_of_service,
+            clinical_note=pa_request.clinical_note,
+            submitted_at=pa_request.submitted_at,
+            decided_at=pa_request.decided_at,
+            service_lines=[ServiceLineOut.model_validate(line) for line in pa_request.service_lines],
         )
 
 
@@ -115,30 +107,73 @@ class NotificationOut(BaseModel):
     request_id: uuid.UUID
     status: str
 
+    @classmethod
+    def of(cls, notification: Notification) -> "NotificationOut":
+        return cls(
+            id=notification.id,
+            created_at=notification.created_at,
+            event_type=notification.event_type,
+            request_id=notification.request_id,
+            status=notification.payload["status"],
+        )
 
-# --- Endpoints ----------------------------------------------------------------------------
+
+# --- Submission endpoint ------------------------------------------------------------------
 
 
-@router.post(
+class LogsSchemaRejections(APIRoute):
+    """Route class for the submission endpoint. A body that fails schema validation is
+    rejected before the endpoint runs, so this route records those rejections in the
+    submission-attempt log too: support must see every attempt, however malformed."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handle = super().get_route_handler()
+
+        async def handle_and_log_schema_rejections(http_request: Request) -> Response:
+            try:
+                return await handle(http_request)
+            except RequestValidationError as exc:
+                await run_in_threadpool(_log_schema_rejection, http_request, exc)
+                raise
+
+        return handle_and_log_schema_rejections
+
+
+def _log_schema_rejection(http_request: Request, exc: RequestValidationError) -> None:
+    with SessionLocal() as session:
+        office = try_principal_from_request(http_request, session)
+    if office is None or office.role != Role.PROVIDER_OFFICE:
+        return  # unauthenticated noise isn't a "submission that didn't go through"
+    context = SubmissionContext(office, http_request.headers.get(IDEMPOTENCY_HEADER))
+    rejection = validation_failed_from_pydantic(exc)
+    AttemptLog(SessionLocal, get_clock()).record_rejection(context, rejection.status_code, rejection.details)
+
+
+submission_router = APIRouter(route_class=LogsSchemaRejections)
+
+
+@submission_router.post(
     "/prior-auth-requests",
     status_code=status.HTTP_201_CREATED,
     response_model=RequestOut,
     summary="Submit a prior authorization request",
     responses={
-        200: {"model": RequestOut, "description": "Replay of an earlier submission with the same Idempotency-Key."},
+        200: {
+            "model": RequestOut,
+            "description": "Replay of an earlier submission with the same Idempotency-Key.",
+        },
         **error_responses(409, 422),
     },
 )
 def submit_request(
     body: SubmissionIn,
     office: OfficeUser,
+    submissions: Submissions,
     response: Response,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
     idempotency_key: Annotated[
         str | None,
         Header(
-            alias="Idempotency-Key",
+            alias=IDEMPOTENCY_HEADER,
             max_length=128,
             description="Recommended for system integrations. Retrying with the same key and "
             "body returns the original request instead of creating a duplicate.",
@@ -148,35 +183,25 @@ def submit_request(
     """Validation reports every problem at once in `error.details`, each with the `field`
     to fix and a stable `code`. Every attempt, accepted or rejected, is logged with the
     `X-Correlation-ID` returned in the response so support can trace it."""
-    request, created = submissions.submit(session, office, body.to_draft(), clock, idempotency_key)
-    if not created:
+    result = submissions.submit(SubmissionContext(office, idempotency_key), body.to_draft())
+    if not result.created:
         response.status_code = status.HTTP_200_OK
-    return RequestOut.of(request)
+    return RequestOut.of(result.pa_request)
 
 
-def _log_rejected_submission(request: Request, err: ValidationFailed) -> None:
-    with SessionLocal() as session:
-        office = try_principal_from_request(request, session)
-    if office is None or office.role != Role.PROVIDER_OFFICE:
-        return  # unauthenticated noise isn't a "submission that didn't go through"
-    submissions.record_rejected_attempt(
-        office, request.headers.get("idempotency-key"), err.details, 422, get_clock().now()
-    )
+# --- Reading ------------------------------------------------------------------------------
 
-
-submit_request.on_validation_error = _log_rejected_submission  # see errors.handle_request_validation_error
+router = APIRouter(prefix="/v1/provider", tags=["Provider offices"], responses=STANDARD_ERRORS)
+router.include_router(submission_router)
 
 
 @router.get("/prior-auth-requests", response_model=list[RequestOut], summary="List your practice's requests")
 def list_requests(
-    office: OfficeUser,
-    session: Session = Depends(get_session),
-    status: RequestStatus | None = None,
-    limit: Limit = 50,
-    offset: Offset = 0,
+    office: OfficeUser, reader: Reader, page: Paging, status: RequestStatus | None = None
 ) -> list[RequestOut]:
-    rows = visibility.list_visible_requests(session, office, status=status, limit=limit, offset=offset)
-    return [RequestOut.of(r) for r in rows]
+    return [
+        RequestOut.of(pa_request) for pa_request in reader.list(office, RequestFilter(status=status), page)
+    ]
 
 
 @router.get(
@@ -185,41 +210,18 @@ def list_requests(
     summary="Get one of your practice's requests",
     responses=error_responses(404),
 )
-def get_request(
-    request_id: uuid.UUID,
-    office: OfficeUser,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
-) -> RequestOut:
-    return RequestOut.of(visibility.get_visible_request(session, office, request_id, clock.now()))
+def get_request(request_id: uuid.UUID, office: OfficeUser, reader: Reader) -> RequestOut:
+    return RequestOut.of(reader.open(office, request_id))
 
 
-@router.get(
-    "/notifications",
-    response_model=list[NotificationOut],
-    summary="Poll for decision notifications",
-)
+@router.get("/notifications", response_model=list[NotificationOut], summary="Poll for decision notifications")
 def list_notifications(
     office: OfficeUser,
-    session: Session = Depends(get_session),
+    outbox: Outbox,
     after_id: Annotated[int, Query(ge=0, description="Return notifications with id greater than this.")] = 0,
-    limit: Limit = 50,
+    limit: Annotated[int, Query(ge=1, le=100, description="Maximum notifications to return.")] = 50,
 ) -> list[NotificationOut]:
     """Events for your practice in order. Store the last `id` you processed and pass it as
     `after_id` next time."""
-    rows = session.scalars(
-        select(Notification)
-        .where(Notification.practice_id == office.practice_id, Notification.id > after_id)
-        .order_by(Notification.id)
-        .limit(limit)
-    )
-    return [
-        NotificationOut(
-            id=n.id,
-            created_at=n.created_at,
-            event_type=n.event_type,
-            request_id=n.request_id,
-            status=n.payload["status"],
-        )
-        for n in rows
-    ]
+    notifications = outbox.for_practice(office.require_practice_id(), after_id, limit)
+    return [NotificationOut.of(notification) for notification in notifications]

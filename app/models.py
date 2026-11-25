@@ -28,7 +28,7 @@ def _text_enum(enum_cls: type[StrEnum]) -> SAEnum:
         native_enum=False,
         create_constraint=False,
         length=32,
-        values_callable=lambda e: [m.value for m in e],
+        values_callable=lambda members: [member.value for member in members],
     )
 
 
@@ -51,9 +51,13 @@ class RequestStatus(StrEnum):
         return self in DECIDED_STATUSES
 
 
-DECIDED_STATUSES = frozenset(
-    {RequestStatus.APPROVED, RequestStatus.DENIED, RequestStatus.PARTIALLY_APPROVED}
-)
+DECIDED_STATUSES = frozenset({RequestStatus.APPROVED, RequestStatus.DENIED, RequestStatus.PARTIALLY_APPROVED})
+
+
+class AttemptOutcome(StrEnum):
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    REPLAYED = "replayed"  # idempotent retry that returned an earlier request
 
 
 class LineOutcome(StrEnum):
@@ -208,7 +212,7 @@ class SubmissionAttempt(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     practice_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("practices.id"))
     idempotency_key: Mapped[str | None]
-    outcome: Mapped[str]  # accepted | rejected | replayed
+    outcome: Mapped[AttemptOutcome] = mapped_column(_text_enum(AttemptOutcome))
     http_status: Mapped[int]
     request_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("prior_auth_requests.id"))
     errors: Mapped[list[Any]]

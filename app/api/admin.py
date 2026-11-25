@@ -4,31 +4,22 @@ import uuid
 from datetime import date, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
 
-from app.api.common import STANDARD_ERRORS, InputModel, Limit, Offset, error_responses
+from app.api.common import STANDARD_ERRORS, InputModel, OutputModel, error_responses
+from app.api.dependencies import Audit, OversightReports, Paging, Reader, Reviews
 from app.auth import Principal, require_role
-from app.clock import Clock, get_clock
-from app.db import get_session
-from app.models import (
-    AuditEvent,
-    LineOutcome,
-    PriorAuthRequest,
-    RequestStatus,
-    Role,
-    SubmissionAttempt,
-    User,
-)
-from app.services import review, visibility
+from app.models import AttemptOutcome, LineOutcome, PriorAuthRequest, RequestStatus, Role
+from app.services.audit import AuditEntry
+from app.services.oversight import AttemptFilter
+from app.services.visibility import RequestFilter
 
 router = APIRouter(prefix="/v1/admin", tags=["Operations admins"], responses=STANDARD_ERRORS)
 AdminUser = Annotated[Principal, Depends(require_role(Role.ADMIN))]
 
 
-class AdminServiceLineOut(BaseModel):
+class AdminServiceLineOut(OutputModel):
     id: uuid.UUID
     code: str
     code_system: str
@@ -57,35 +48,23 @@ class AdminRequestOut(BaseModel):
     service_lines: list[AdminServiceLineOut]
 
     @classmethod
-    def of(cls, r: PriorAuthRequest) -> "AdminRequestOut":
+    def of(cls, pa_request: PriorAuthRequest) -> "AdminRequestOut":
         return cls(
-            id=r.id,
-            status=r.status,
-            member_number=r.member.member_number,
-            practice_id=r.practice_id,
-            practice_name=r.practice.name,
-            submitted_by_user_id=r.submitted_by_user_id,
-            submitted_at=r.submitted_at,
-            diagnosis_code=r.diagnosis_code,
-            date_of_service=r.date_of_service,
-            clinical_note=r.clinical_note,
-            assigned_reviewer_user_id=r.assigned_reviewer_id,
-            assigned_at=r.assigned_at,
-            decided_by_user_id=r.decided_by_user_id,
-            decided_at=r.decided_at,
-            service_lines=[
-                AdminServiceLineOut(
-                    id=l.id,
-                    code=l.code,
-                    code_system=l.code_system,
-                    units=l.units,
-                    outcome=l.outcome,
-                    denial_reason=l.denial_reason,
-                    decided_by_user_id=l.decided_by_user_id,
-                    decided_at=l.decided_at,
-                )
-                for l in r.service_lines
-            ],
+            id=pa_request.id,
+            status=pa_request.status,
+            member_number=pa_request.member.member_number,
+            practice_id=pa_request.practice_id,
+            practice_name=pa_request.practice.name,
+            submitted_by_user_id=pa_request.submitted_by_user_id,
+            submitted_at=pa_request.submitted_at,
+            diagnosis_code=pa_request.diagnosis_code,
+            date_of_service=pa_request.date_of_service,
+            clinical_note=pa_request.clinical_note,
+            assigned_reviewer_user_id=pa_request.assigned_reviewer_id,
+            assigned_at=pa_request.assigned_at,
+            decided_by_user_id=pa_request.decided_by_user_id,
+            decided_at=pa_request.decided_at,
+            service_lines=[AdminServiceLineOut.model_validate(line) for line in pa_request.service_lines],
         )
 
 
@@ -99,6 +78,20 @@ class AuditEventOut(BaseModel):
     correlation_id: str | None
     details: dict[str, Any]
 
+    @classmethod
+    def of(cls, entry: AuditEntry) -> "AuditEventOut":
+        event = entry.event
+        return cls(
+            id=event.id,
+            occurred_at=event.occurred_at,
+            actor_user_id=event.actor_user_id,
+            actor_display_name=entry.actor_display_name,
+            actor_role=event.actor_role,
+            action=event.action,
+            correlation_id=event.correlation_id,
+            details=event.details,
+        )
+
 
 class AssignmentIn(InputModel):
     reviewer_user_id: uuid.UUID | None = Field(
@@ -106,20 +99,20 @@ class AssignmentIn(InputModel):
     )
 
 
-class SubmissionAttemptOut(BaseModel):
+class SubmissionAttemptOut(OutputModel):
     id: int
     occurred_at: datetime
     correlation_id: str
     user_id: uuid.UUID | None
     practice_id: uuid.UUID | None
     idempotency_key: str | None
-    outcome: str
+    outcome: AttemptOutcome
     http_status: int
     request_id: uuid.UUID | None
     errors: list[dict[str, Any]]
 
 
-class ReviewerWorkloadOut(BaseModel):
+class ReviewerWorkloadOut(OutputModel):
     reviewer_user_id: uuid.UUID
     display_name: str
     open_requests: int
@@ -129,22 +122,16 @@ class ReviewerWorkloadOut(BaseModel):
 @router.get("/prior-auth-requests", response_model=list[AdminRequestOut], summary="Search all requests")
 def list_requests(
     admin: AdminUser,
-    session: Session = Depends(get_session),
+    reader: Reader,
+    page: Paging,
     status: RequestStatus | None = None,
     practice_id: uuid.UUID | None = None,
     reviewer_user_id: uuid.UUID | None = None,
-    limit: Limit = 50,
-    offset: Offset = 0,
 ) -> list[AdminRequestOut]:
-    filters = []
-    if practice_id:
-        filters.append(PriorAuthRequest.practice_id == practice_id)
-    if reviewer_user_id:
-        filters.append(PriorAuthRequest.assigned_reviewer_id == reviewer_user_id)
-    rows = visibility.list_visible_requests(
-        session, admin, status=status, limit=limit, offset=offset, extra_filters=tuple(filters)
+    request_filter = RequestFilter(
+        status=status, practice_id=practice_id, assigned_reviewer_id=reviewer_user_id
     )
-    return [AdminRequestOut.of(r) for r in rows]
+    return [AdminRequestOut.of(pa_request) for pa_request in reader.list(admin, request_filter, page)]
 
 
 @router.get(
@@ -153,13 +140,8 @@ def list_requests(
     summary="Get any request",
     responses=error_responses(404),
 )
-def get_request(
-    request_id: uuid.UUID,
-    admin: AdminUser,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
-) -> AdminRequestOut:
-    return AdminRequestOut.of(visibility.get_visible_request(session, admin, request_id, clock.now()))
+def get_request(request_id: uuid.UUID, admin: AdminUser, reader: Reader) -> AdminRequestOut:
+    return AdminRequestOut.of(reader.open(admin, request_id))
 
 
 @router.get(
@@ -168,32 +150,10 @@ def get_request(
     summary="Every step taken on a request: who did what, and when",
     responses=error_responses(404),
 )
-def audit_trail(
-    request_id: uuid.UUID,
-    admin: AdminUser,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
-) -> list[AuditEventOut]:
-    visibility.get_visible_request(session, admin, request_id, clock.now())  # 404s, and logs the access
-    rows = session.execute(
-        select(AuditEvent, User.display_name)
-        .join(User, User.id == AuditEvent.actor_user_id)
-        .where(AuditEvent.request_id == request_id)
-        .order_by(AuditEvent.id)
-    )
-    return [
-        AuditEventOut(
-            id=e.id,
-            occurred_at=e.occurred_at,
-            actor_user_id=e.actor_user_id,
-            actor_display_name=name,
-            actor_role=e.actor_role,
-            action=e.action,
-            correlation_id=e.correlation_id,
-            details=e.details,
-        )
-        for e, name in rows
-    ]
+def audit_trail(request_id: uuid.UUID, admin: AdminUser, reader: Reader, audit: Audit) -> list[AuditEventOut]:
+    """Reading the trail is itself an access to the request, so it is logged as a view."""
+    pa_request = reader.open(admin, request_id)
+    return [AuditEventOut.of(entry) for entry in audit.entries_for(pa_request.id)]
 
 
 @router.put(
@@ -203,13 +163,13 @@ def audit_trail(
     responses=error_responses(404, 409, 422),
 )
 def reassign(
-    request_id: uuid.UUID,
-    body: AssignmentIn,
-    admin: AdminUser,
-    session: Session = Depends(get_session),
-    clock: Clock = Depends(get_clock),
+    request_id: uuid.UUID, body: AssignmentIn, admin: AdminUser, reviews: Reviews
 ) -> AdminRequestOut:
-    return AdminRequestOut.of(review.reassign(session, admin, request_id, body.reviewer_user_id, clock))
+    if body.reviewer_user_id is None:
+        pa_request = reviews.return_to_queue(admin, request_id)
+    else:
+        pa_request = reviews.reassign(admin, request_id, body.reviewer_user_id)
+    return AdminRequestOut.of(pa_request)
 
 
 @router.get(
@@ -219,59 +179,28 @@ def reassign(
 )
 def submission_attempts(
     admin: AdminUser,
-    session: Session = Depends(get_session),
+    oversight: OversightReports,
+    page: Paging,
     correlation_id: str | None = None,
     practice_id: uuid.UUID | None = None,
-    outcome: Annotated[str | None, Query(pattern="^(accepted|rejected|replayed)$")] = None,
+    outcome: AttemptOutcome | None = None,
     since: datetime | None = None,
-    limit: Limit = 50,
-    offset: Offset = 0,
 ) -> list[SubmissionAttemptOut]:
     """Every call to the submission endpoint is recorded, accepted or not, with the errors we
     returned (never the submitted clinical content). Search by the office's practice and
     time window, or by the `X-Correlation-ID` the office received."""
-    query = select(SubmissionAttempt)
-    if correlation_id:
-        query = query.where(SubmissionAttempt.correlation_id == correlation_id)
-    if practice_id:
-        query = query.where(SubmissionAttempt.practice_id == practice_id)
-    if outcome:
-        query = query.where(SubmissionAttempt.outcome == outcome)
-    if since:
-        query = query.where(SubmissionAttempt.occurred_at >= since)
-    rows = session.scalars(query.order_by(SubmissionAttempt.id.desc()).limit(limit).offset(offset))
-    return [SubmissionAttemptOut.model_validate(a, from_attributes=True) for a in rows]
+    attempt_filter = AttemptFilter(
+        correlation_id=correlation_id, practice_id=practice_id, outcome=outcome, since=since
+    )
+    return [
+        SubmissionAttemptOut.model_validate(attempt)
+        for attempt in oversight.submission_attempts(attempt_filter, page)
+    ]
 
 
 @router.get(
-    "/reviewer-workload",
-    response_model=list[ReviewerWorkloadOut],
-    summary="Open requests per reviewer",
+    "/reviewer-workload", response_model=list[ReviewerWorkloadOut], summary="Open requests per reviewer"
 )
-def reviewer_workload(admin: AdminUser, session: Session = Depends(get_session)) -> list[ReviewerWorkloadOut]:
+def reviewer_workload(admin: AdminUser, oversight: OversightReports) -> list[ReviewerWorkloadOut]:
     """Every reviewer, including those with nothing open, busiest first."""
-    open_work = (
-        select(
-            PriorAuthRequest.assigned_reviewer_id.label("reviewer_id"),
-            func.count().label("open_requests"),
-            func.min(PriorAuthRequest.assigned_at).label("oldest_assigned_at"),
-        )
-        .where(PriorAuthRequest.status == RequestStatus.IN_REVIEW)
-        .group_by(PriorAuthRequest.assigned_reviewer_id)
-        .subquery()
-    )
-    rows = session.execute(
-        select(User.id, User.display_name, open_work.c.open_requests, open_work.c.oldest_assigned_at)
-        .outerjoin(open_work, open_work.c.reviewer_id == User.id)
-        .where(User.role == Role.REVIEWER)
-        .order_by(func.coalesce(open_work.c.open_requests, 0).desc(), User.display_name)
-    )
-    return [
-        ReviewerWorkloadOut(
-            reviewer_user_id=uid,
-            display_name=name,
-            open_requests=count or 0,
-            oldest_assigned_at=oldest,
-        )
-        for uid, name, count, oldest in rows
-    ]
+    return [ReviewerWorkloadOut.model_validate(workload) for workload in oversight.reviewer_workload()]

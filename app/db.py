@@ -1,5 +1,7 @@
 from collections.abc import Iterator
+from typing import Annotated
 
+from fastapi import Depends
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -10,13 +12,24 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 
 def get_session() -> Iterator[Session]:
-    """FastAPI dependency: one session per HTTP request.
+    """Unit of work per HTTP request.
 
-    Services own their transactions (they call commit), so a request that raises
-    midway never leaves half-written state behind: the session is rolled back on close.
+    Services only stage changes; the transaction is committed here once the endpoint returns
+    successfully, and rolled back if it raised. A change and its audit event therefore always
+    commit together, and services compose without each one committing on its own.
     """
     session = SessionLocal()
     try:
         yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
     finally:
         session.close()
+
+
+# scope="function" runs the commit right after the endpoint returns, before the response is
+# sent, so a failed commit becomes an error response rather than a silently lost write.
+# Every dependency must use this same alias so they share one session per request.
+DbSession = Annotated[Session, Depends(get_session, scope="function")]

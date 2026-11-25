@@ -1,4 +1,4 @@
-"""Who can see which requests. Every read goes through here.
+"""Who can see which requests. Every read of a request goes through here.
 
 Requests a caller may not see are reported as "not found" rather than "forbidden", so the
 API never confirms that a request (and thus a patient's care) exists to someone outside it.
@@ -7,7 +7,7 @@ What each audience sees *within* a request is decided by its response schema in 
 """
 
 import uuid
-from datetime import datetime
+from dataclasses import dataclass
 
 from sqlalchemy import Select, or_, select
 from sqlalchemy.orm import Session
@@ -15,9 +15,16 @@ from sqlalchemy.orm import Session
 from app.auth import Principal
 from app.errors import NotFound
 from app.models import PriorAuthRequest, RequestStatus, Role
-from app.services import audit
-from app.services.audit import AuditAction
-from app.services.review import treats_member_clause
+from app.services.audit import AuditAction, AuditTrail
+from app.services.conflicts import treats_member
+from app.services.paging import Page
+
+
+@dataclass(frozen=True)
+class RequestFilter:
+    status: RequestStatus | None = None
+    practice_id: uuid.UUID | None = None
+    assigned_reviewer_id: uuid.UUID | None = None
 
 
 def visible_requests(principal: Principal) -> Select[tuple[PriorAuthRequest]]:
@@ -33,13 +40,12 @@ def visible_requests(principal: Principal) -> Select[tuple[PriorAuthRequest]]:
             return query.where(PriorAuthRequest.practice_id == principal.practice_id)
         case Role.REVIEWER:
             # Reviewers need to read the queue to pick work, plus their own cases.
-            in_queue = PriorAuthRequest.status == RequestStatus.PENDING_REVIEW
-            conflict = treats_member_clause(principal.clinician_id, PriorAuthRequest.member_id)
-            if conflict is not None:
-                in_queue = in_queue & ~conflict
+            claimable = (PriorAuthRequest.status == RequestStatus.PENDING_REVIEW) & ~treats_member(
+                principal.clinician_id, PriorAuthRequest.member_id
+            )
             return query.where(
                 or_(
-                    in_queue,
+                    claimable,
                     PriorAuthRequest.assigned_reviewer_id == principal.user_id,
                     PriorAuthRequest.decided_by_user_id == principal.user_id,
                 )
@@ -47,30 +53,37 @@ def visible_requests(principal: Principal) -> Select[tuple[PriorAuthRequest]]:
     raise AssertionError(f"unhandled role {principal.role}")
 
 
-def get_visible_request(
-    session: Session, principal: Principal, request_id: uuid.UUID, now: datetime
-) -> PriorAuthRequest:
-    """Fetch one request the caller may see, and record the access in the audit trail
-    (HIPAA expects us to be able to say who looked at a patient's information)."""
-    request = session.scalar(visible_requests(principal).where(PriorAuthRequest.id == request_id))
-    if request is None:
-        raise NotFound("No prior authorization request with this ID.")
-    audit.record(session, principal, AuditAction.VIEWED, now, request_id=request.id)
-    session.commit()
-    return request
+class RequestReader:
+    def __init__(self, session: Session, audit: AuditTrail):
+        self._session = session
+        self._audit = audit
+
+    def open(self, principal: Principal, request_id: uuid.UUID) -> PriorAuthRequest:
+        """Read one request on the caller's behalf, and log that access in the audit trail
+        (HIPAA expects us to be able to say who looked at a patient's information)."""
+        pa_request = self._find(principal, request_id)
+        self._audit.record(principal, AuditAction.VIEWED, pa_request.id)
+        return pa_request
+
+    def list(self, principal: Principal, request_filter: RequestFilter, page: Page) -> list[PriorAuthRequest]:
+        query = _apply_filter(visible_requests(principal), request_filter)
+        query = query.order_by(PriorAuthRequest.submitted_at.desc(), PriorAuthRequest.id)
+        return list(self._session.scalars(query.limit(page.limit).offset(page.offset)))
+
+    def _find(self, principal: Principal, request_id: uuid.UUID) -> PriorAuthRequest:
+        pa_request = self._session.scalar(
+            visible_requests(principal).where(PriorAuthRequest.id == request_id)
+        )
+        if pa_request is None:
+            raise NotFound("No prior authorization request with this ID.")
+        return pa_request
 
 
-def list_visible_requests(
-    session: Session,
-    principal: Principal,
-    *,
-    status: RequestStatus | None = None,
-    limit: int = 50,
-    offset: int = 0,
-    extra_filters: tuple = (),
-) -> list[PriorAuthRequest]:
-    query = visible_requests(principal).where(*extra_filters)
-    if status is not None:
-        query = query.where(PriorAuthRequest.status == status)
-    query = query.order_by(PriorAuthRequest.submitted_at.desc(), PriorAuthRequest.id)
-    return list(session.scalars(query.limit(limit).offset(offset)))
+def _apply_filter(query: Select, request_filter: RequestFilter) -> Select:
+    if request_filter.status is not None:
+        query = query.where(PriorAuthRequest.status == request_filter.status)
+    if request_filter.practice_id is not None:
+        query = query.where(PriorAuthRequest.practice_id == request_filter.practice_id)
+    if request_filter.assigned_reviewer_id is not None:
+        query = query.where(PriorAuthRequest.assigned_reviewer_id == request_filter.assigned_reviewer_id)
+    return query

@@ -1,14 +1,8 @@
 """Small pieces shared by the audience-specific routers."""
 
-from typing import Annotated
-
-from fastapi import Query
 from pydantic import BaseModel, ConfigDict
 
 from app.errors import error_body
-
-Limit = Annotated[int, Query(ge=1, le=100, description="Page size (max 100).")]
-Offset = Annotated[int, Query(ge=0, description="Number of results to skip.")]
 
 
 class InputModel(BaseModel):
@@ -16,6 +10,12 @@ class InputModel(BaseModel):
     (`unit` for `units`) is reported instead of silently ignored."""
 
     model_config = ConfigDict(extra="forbid")
+
+
+class OutputModel(BaseModel):
+    """Base for responses that mirror an ORM object field-for-field."""
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 def error_responses(*statuses: int) -> dict:
@@ -29,8 +29,8 @@ def error_responses(*statuses: int) -> dict:
     }
     example = error_body("validation_failed", "The request has 1 problem. ...")
     return {
-        s: {"description": descriptions[s], "content": {"application/json": {"example": example}}}
-        for s in statuses
+        status: {"description": descriptions[status], "content": {"application/json": {"example": example}}}
+        for status in statuses
     }
 
 

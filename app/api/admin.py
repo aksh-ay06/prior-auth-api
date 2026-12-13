@@ -1,15 +1,18 @@
 """API for operations admins: oversight, reassignment, audit, and support tooling."""
 
+import re
 import uuid
 from datetime import date, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, Response
 from pydantic import BaseModel, Field
 
-from app.api.common import STANDARD_ERRORS, InputModel, OutputModel, error_responses
+from app.api.common import STANDARD_ERRORS, InputModel, OutputModel, SingleLineText, error_responses
 from app.api.dependencies import Audit, OversightReports, Paging, Reader, Reviews
 from app.auth import Principal, require_role
+from app.db import DbSession
+from app.errors import FieldError, PreconditionRequired, ValidationFailed
 from app.models import AttemptOutcome, LineOutcome, PriorAuthRequest, RequestStatus, Role
 from app.services.audit import AuditEntry
 from app.services.oversight import AttemptFilter
@@ -32,6 +35,10 @@ class AdminServiceLineOut(OutputModel):
 
 class AdminRequestOut(BaseModel):
     id: uuid.UUID
+    version: int = Field(
+        description="Changes whenever the request does. Send it back as `If-Match` when "
+        "reassigning, so a change made since you loaded the request isn't overwritten."
+    )
     status: RequestStatus
     member_number: str
     practice_id: uuid.UUID
@@ -51,6 +58,7 @@ class AdminRequestOut(BaseModel):
     def of(cls, pa_request: PriorAuthRequest) -> "AdminRequestOut":
         return cls(
             id=pa_request.id,
+            version=pa_request.version,
             status=pa_request.status,
             member_number=pa_request.member.member_number,
             practice_id=pa_request.practice_id,
@@ -66,6 +74,28 @@ class AdminRequestOut(BaseModel):
             decided_at=pa_request.decided_at,
             service_lines=[AdminServiceLineOut.model_validate(line) for line in pa_request.service_lines],
         )
+
+
+def etag(version: int) -> str:
+    return f'"{version}"'
+
+
+_IF_MATCH = re.compile(r'^(?:W/)?"?(\d{1,9})"?$')
+
+
+def seen_version(if_match: str | None) -> int:
+    """The version the admin last saw, from If-Match. Required: a reassignment based on an
+    unknown view of the request can't be checked against changes made in the meantime."""
+    if if_match is None:
+        raise PreconditionRequired(
+            "Send the request's current ETag (from GET, or the `version` field) in the If-Match "
+            "header, so we can tell whether it changed since you loaded it."
+        )
+    match = _IF_MATCH.match(if_match.strip())
+    if match is None:
+        message = 'Must be the ETag returned for this request, e.g. "3".'
+        raise ValidationFailed([FieldError("If-Match", "invalid_if_match", message)])
+    return int(match.group(1))
 
 
 class AuditEventOut(BaseModel):
@@ -122,6 +152,7 @@ class ReviewerWorkloadOut(OutputModel):
 @router.get("/prior-auth-requests", response_model=list[AdminRequestOut], summary="Search all requests")
 def list_requests(
     admin: AdminUser,
+    session: DbSession,
     reader: Reader,
     page: Paging,
     status: RequestStatus | None = None,
@@ -131,7 +162,8 @@ def list_requests(
     request_filter = RequestFilter(
         status=status, practice_id=practice_id, assigned_reviewer_id=reviewer_user_id
     )
-    return [AdminRequestOut.of(pa_request) for pa_request in reader.list(admin, request_filter, page)]
+    with session.begin():
+        return [AdminRequestOut.of(pa_request) for pa_request in reader.list(admin, request_filter, page)]
 
 
 @router.get(
@@ -140,8 +172,13 @@ def list_requests(
     summary="Get any request",
     responses=error_responses(404),
 )
-def get_request(request_id: uuid.UUID, admin: AdminUser, reader: Reader) -> AdminRequestOut:
-    return AdminRequestOut.of(reader.open(admin, request_id))
+def get_request(
+    request_id: uuid.UUID, admin: AdminUser, session: DbSession, reader: Reader, response: Response
+) -> AdminRequestOut:
+    with session.begin():  # commits the audit record of this view
+        out = AdminRequestOut.of(reader.open(admin, request_id))
+    response.headers["ETag"] = etag(out.version)
+    return out
 
 
 @router.get(
@@ -150,26 +187,46 @@ def get_request(request_id: uuid.UUID, admin: AdminUser, reader: Reader) -> Admi
     summary="Every step taken on a request: who did what, and when",
     responses=error_responses(404),
 )
-def audit_trail(request_id: uuid.UUID, admin: AdminUser, reader: Reader, audit: Audit) -> list[AuditEventOut]:
+def audit_trail(
+    request_id: uuid.UUID, admin: AdminUser, session: DbSession, reader: Reader, audit: Audit
+) -> list[AuditEventOut]:
     """Reading the trail is itself an access to the request, so it is logged as a view."""
-    pa_request = reader.open(admin, request_id)
-    return [AuditEventOut.of(entry) for entry in audit.entries_for(pa_request.id)]
+    with session.begin():
+        pa_request = reader.open(admin, request_id)
+        return [AuditEventOut.of(entry) for entry in audit.entries_for(pa_request.id)]
 
 
 @router.put(
     "/prior-auth-requests/{request_id}/assignment",
     response_model=AdminRequestOut,
     summary="Reassign a request, or return it to the queue",
-    responses=error_responses(404, 409, 422),
+    responses={
+        **error_responses(404, 409, 422),
+        412: {"description": "The request changed since you loaded it (`stale_version`). Reload and retry."},
+        428: {"description": "`If-Match` is missing (`precondition_required`)."},
+    },
 )
 def reassign(
-    request_id: uuid.UUID, body: AssignmentIn, admin: AdminUser, reviews: Reviews
+    request_id: uuid.UUID,
+    body: AssignmentIn,
+    admin: AdminUser,
+    session: DbSession,
+    reviews: Reviews,
+    response: Response,
+    if_match: Annotated[
+        SingleLineText | None,
+        Header(alias="If-Match", description="The request's ETag (its `version`) when you loaded it."),
+    ] = None,
 ) -> AdminRequestOut:
-    if body.reviewer_user_id is None:
-        pa_request = reviews.return_to_queue(admin, request_id)
-    else:
-        pa_request = reviews.reassign(admin, request_id, body.reviewer_user_id)
-    return AdminRequestOut.of(pa_request)
+    version = seen_version(if_match)
+    with session.begin():
+        if body.reviewer_user_id is None:
+            pa_request = reviews.return_to_queue(admin, request_id, version)
+        else:
+            pa_request = reviews.reassign(admin, request_id, body.reviewer_user_id, version)
+        out = AdminRequestOut.of(pa_request)
+    response.headers["ETag"] = etag(out.version)
+    return out
 
 
 @router.get(
@@ -179,9 +236,10 @@ def reassign(
 )
 def submission_attempts(
     admin: AdminUser,
+    session: DbSession,
     oversight: OversightReports,
     page: Paging,
-    correlation_id: str | None = None,
+    correlation_id: SingleLineText | None = None,
     practice_id: uuid.UUID | None = None,
     outcome: AttemptOutcome | None = None,
     since: datetime | None = None,
@@ -192,15 +250,17 @@ def submission_attempts(
     attempt_filter = AttemptFilter(
         correlation_id=correlation_id, practice_id=practice_id, outcome=outcome, since=since
     )
-    return [
-        SubmissionAttemptOut.model_validate(attempt)
-        for attempt in oversight.submission_attempts(attempt_filter, page)
-    ]
+    with session.begin():
+        attempts = oversight.submission_attempts(attempt_filter, page)
+        return [SubmissionAttemptOut.model_validate(attempt) for attempt in attempts]
 
 
 @router.get(
     "/reviewer-workload", response_model=list[ReviewerWorkloadOut], summary="Open requests per reviewer"
 )
-def reviewer_workload(admin: AdminUser, oversight: OversightReports) -> list[ReviewerWorkloadOut]:
+def reviewer_workload(
+    admin: AdminUser, session: DbSession, oversight: OversightReports
+) -> list[ReviewerWorkloadOut]:
     """Every reviewer, including those with nothing open, busiest first."""
-    return [ReviewerWorkloadOut.model_validate(workload) for workload in oversight.reviewer_workload()]
+    with session.begin():
+        return [ReviewerWorkloadOut.model_validate(workload) for workload in oversight.reviewer_workload()]

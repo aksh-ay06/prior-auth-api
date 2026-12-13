@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+from sqlalchemy import text
+
 from app import seed as s
 from app.auth import Principal
-from app.db import SessionLocal
+from app.db import SessionLocal, engine
 from app.models import Role
 from app.services.audit import AuditTrail
 from app.services.notifications import NotificationOutbox
@@ -14,9 +16,11 @@ from tests.helpers import (
     HONOLULU_OFFICE,
     NURSE,
     PORTLAND_OFFICE,
+    assign,
     claim,
     decide,
     error_codes,
+    nth_day,
     submit,
 )
 
@@ -32,10 +36,6 @@ def decision_url(request_id: str) -> str:
     return f"/v1/reviewer/prior-auth-requests/{request_id}/decision"
 
 
-def assignment_url(request_id: str) -> str:
-    return f"/v1/admin/prior-auth-requests/{request_id}/assignment"
-
-
 def submit_for_jordan(client) -> dict:
     """Jordan is a patient at the Honolulu practice, where Dr. Kealoha works."""
     return submit(client, headers=HONOLULU_OFFICE, member_number="M100002")
@@ -47,14 +47,14 @@ def submit_for_jordan(client) -> dict:
 def test_queue_lists_oldest_first(client, clock):
     older = submit(client)
     clock.advance(timedelta(minutes=1))
-    newer = submit(client)
+    newer = submit(client, date_of_service=nth_day(1))
     assert [item["id"] for item in client.get(QUEUE, headers=NURSE).json()] == [older["id"], newer["id"]]
 
 
 def test_claim_next_assigns_the_oldest_request_to_the_caller(client, clock):
     older = submit(client)
     clock.advance(timedelta(minutes=1))
-    submit(client)
+    submit(client, date_of_service=nth_day(1))
 
     claimed = client.post(CLAIM_NEXT, headers=NURSE).json()
     assert claimed["id"] == older["id"]
@@ -84,8 +84,8 @@ def test_claim_next_on_empty_queue_returns_204(client):
 
 
 def test_concurrent_claim_next_never_hands_out_the_same_request(client, clock):
-    for _ in range(5):
-        submit(client)
+    for day in range(5):
+        submit(client, date_of_service=nth_day(day))
     nurse = Principal(user_id=s.USER_NURSE_CHEN, role=Role.REVIEWER)
 
     def grab(_):
@@ -131,8 +131,7 @@ def test_claim_next_skips_patients_the_reviewer_treats(client):
 
 def test_admin_cannot_assign_a_reviewer_who_treats_the_patient(client):
     jordans = submit_for_jordan(client)
-    body = {"reviewer_user_id": str(s.USER_DR_KEALOHA)}
-    response = client.put(assignment_url(jordans["id"]), json=body, headers=ADMIN)
+    response = assign(client, jordans["id"], s.USER_DR_KEALOHA)
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "reviewer_conflict_of_interest"
 
@@ -224,7 +223,7 @@ def test_decisions_are_final(client):
 def test_decided_requests_cannot_be_reassigned(client):
     pa_request = claim(client, submit(client)["id"])
     decide(client, pa_request, ["approved", "approved"])
-    response = client.put(assignment_url(pa_request["id"]), json={"reviewer_user_id": None}, headers=ADMIN)
+    response = assign(client, pa_request["id"], None)
     assert response.status_code == 409 and response.json()["error"]["code"] == "already_decided"
 
 
@@ -233,15 +232,13 @@ def test_decided_requests_cannot_be_reassigned(client):
 
 def test_admin_hands_a_request_to_another_reviewer(client):
     pa_request = claim(client, submit(client)["id"])
-    body = {"reviewer_user_id": str(s.USER_DR_KEALOHA)}
-    response = client.put(assignment_url(pa_request["id"]), json=body, headers=ADMIN)
+    response = assign(client, pa_request["id"], s.USER_DR_KEALOHA)
     assert response.json()["assigned_reviewer_user_id"] == str(s.USER_DR_KEALOHA)
 
 
 def test_original_reviewer_loses_a_reassigned_request(client):
     pa_request = claim(client, submit(client)["id"])
-    body = {"reviewer_user_id": str(s.USER_DR_KEALOHA)}
-    client.put(assignment_url(pa_request["id"]), json=body, headers=ADMIN)
+    assign(client, pa_request["id"], s.USER_DR_KEALOHA)
     assert (
         decide(client, pa_request, ["approved", "approved"]).json()["error"]["code"] == "not_assigned_to_you"
     )
@@ -250,15 +247,14 @@ def test_original_reviewer_loses_a_reassigned_request(client):
 
 def test_admin_returns_a_request_to_the_queue(client):
     pa_request = claim(client, submit(client)["id"])
-    response = client.put(assignment_url(pa_request["id"]), json={"reviewer_user_id": None}, headers=ADMIN)
+    response = assign(client, pa_request["id"], None)
     assert response.json()["status"] == "pending_review"
     assert response.json()["assigned_reviewer_user_id"] is None
 
 
 def test_requests_can_only_be_assigned_to_reviewers(client):
     pa_request = claim(client, submit(client)["id"])
-    body = {"reviewer_user_id": str(s.USER_ADMIN)}
-    response = client.put(assignment_url(pa_request["id"]), json=body, headers=ADMIN)
+    response = assign(client, pa_request["id"], s.USER_ADMIN)
     assert response.status_code == 422
     assert error_codes(response) == [("reviewer_user_id", "not_a_reviewer")]
 
@@ -267,10 +263,10 @@ def test_requests_can_only_be_assigned_to_reviewers(client):
 
 
 def test_reviewer_workload_counts_open_requests_only(client):
-    claim(client, submit(client)["id"])
-    claim(client, submit(client)["id"])
-    decide(client, claim(client, submit(client)["id"]), ["approved", "approved"])
-    claim(client, submit(client)["id"], headers=DR_KEALOHA)
+    claim(client, submit(client, date_of_service=nth_day(0))["id"])
+    claim(client, submit(client, date_of_service=nth_day(1))["id"])
+    decide(client, claim(client, submit(client, date_of_service=nth_day(2))["id"]), ["approved", "approved"])
+    claim(client, submit(client, date_of_service=nth_day(3))["id"], headers=DR_KEALOHA)
 
     workload = client.get("/v1/admin/reviewer-workload", headers=ADMIN).json()
     assert [(w["display_name"], w["open_requests"]) for w in workload] == [
@@ -308,3 +304,34 @@ def test_offices_only_get_their_own_notifications(client):
 def test_a_cursor_not_issued_by_the_api_is_rejected(client):
     response = client.get("/v1/provider/notifications?cursor=%%%", headers=PORTLAND_OFFICE)
     assert response.status_code == 422 and error_codes(response) == [("cursor", "invalid_cursor")]
+
+
+# --- Coverage at decision time --------------------------------------------------------------
+
+
+def end_alexs_coverage_before_the_date_of_service():
+    """Coverage ends while the request waits in the queue (the default date is 2026-07-01)."""
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE coverages SET end_date = '2026-06-20' WHERE member_id = :member"),
+            {"member": str(s.ALEX)},
+        )
+
+
+def test_approvals_are_refused_once_coverage_has_ended(client):
+    pa_request = claim(client, submit(client)["id"])
+    end_alexs_coverage_before_the_date_of_service()
+
+    response = decide(client, pa_request, ["approved", "denied"])
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "coverage_ended"
+    assert error_codes(response) == [("decisions[0].outcome", "coverage_ended")]
+
+
+def test_a_request_whose_coverage_ended_can_still_be_denied(client):
+    pa_request = claim(client, submit(client)["id"])
+    end_alexs_coverage_before_the_date_of_service()
+    response = decide(
+        client, pa_request, ["denied", "denied"], denial_reason="Not eligible on date of service."
+    )
+    assert response.status_code == 200 and response.json()["status"] == "denied"

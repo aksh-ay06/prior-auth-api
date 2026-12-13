@@ -1,8 +1,37 @@
 """Small pieces shared by the audience-specific routers."""
 
-from pydantic import BaseModel, ConfigDict
+import unicodedata
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, ConfigDict
+from pydantic_core import PydanticCustomError
 
 from app.errors import error_body
+
+CONTROL_CHARACTER = "control_character"
+_LINE_BREAKS = frozenset("\t\n\r")
+
+
+def _text_without_control_characters(allowed: frozenset[str]):
+    def check(value: str) -> str:
+        for character in value:
+            # Cc: control characters, e.g. NUL, which PostgreSQL can't store in text at all.
+            # Cs: lone surrogates, which JSON allows ("\ud800") but can't be encoded as UTF-8.
+            if unicodedata.category(character) in ("Cc", "Cs") and character not in allowed:
+                raise PydanticCustomError(
+                    CONTROL_CHARACTER,
+                    "Contains a control or invalid character (U+{code:04X}). Remove it and resubmit.",
+                    {"code": ord(character)},
+                )
+        return value
+
+    return AfterValidator(check)
+
+
+# Every free-form string the API accepts uses one of these two types, so bad characters are
+# a 422 naming the field, never a database error (and a 500) further down.
+SingleLineText = Annotated[str, _text_without_control_characters(frozenset())]
+MultiLineText = Annotated[str, _text_without_control_characters(_LINE_BREAKS)]
 
 
 class InputModel(BaseModel):

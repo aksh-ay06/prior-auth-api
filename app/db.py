@@ -25,32 +25,41 @@ def build_engine(database_url: str | URL) -> Engine:
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout_s,
         connect_args={"connect_timeout": settings.db_connect_timeout_s, "options": server_timeouts},
+        # Bound values are request data (clinical notes, member numbers, denial reasons): keep
+        # them out of exception messages, and so out of every traceback that gets logged.
+        hide_parameters=True,
     )
 
 
 engine = build_engine(get_settings().sqlalchemy_url)
+
+# For scripts and tests, which manage their own transactions.
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+# For HTTP requests. autobegin=False: the session refuses to touch the database until the code
+# using it opens a transaction with `with session.begin():`. So every endpoint states where
+# its transaction starts and where it commits, and nothing commits that it didn't put there.
+RequestSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, autobegin=False)
 
 
 def get_session() -> Iterator[Session]:
-    """Unit of work per HTTP request.
+    """One session per HTTP request, shared by the endpoint and every service it uses.
 
-    Services only stage changes; the transaction is committed here once the endpoint returns
-    successfully, and rolled back if it raised. A change and its audit event therefore always
-    commit together, and services compose without each one committing on its own.
-    """
-    session = SessionLocal()
+    This never commits. Endpoints open their own transaction(s):
+
+        with session.begin():  # commits when the block exits, rolls back if it raises
+            ...
+
+    and build their response inside the block, so the response only goes out after the commit
+    succeeded. Closing the session here rolls back anything left uncommitted."""
+    session = RequestSession()
     try:
         yield session
-        session.commit()
-    except Exception:
-        session.rollback()
-        raise
     finally:
         session.close()
 
 
-# scope="function" runs the commit right after the endpoint returns, before the response is
-# sent, so a failed commit becomes an error response rather than a silently lost write.
+# scope="function" closes the session (returning its connection to the pool) as soon as the
+# endpoint returns, rather than after the response has been sent.
 # Every dependency must use this same alias so they share one session per request.
 DbSession = Annotated[Session, Depends(get_session, scope="function")]

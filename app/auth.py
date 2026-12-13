@@ -80,7 +80,9 @@ def get_principal(
 ) -> Principal:
     if credentials is None:
         raise Unauthenticated("Send an `Authorization: Bearer <token>` header.")
-    return load_principal(session, credentials.credentials)
+    # Runs before the endpoint, in its own read-only transaction; the endpoint then opens its own.
+    with session.begin():
+        return load_principal(session, credentials.credentials)
 
 
 def try_principal_from_request(http_request: Request, session: Session) -> Principal | None:

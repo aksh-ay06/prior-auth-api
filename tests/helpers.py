@@ -1,5 +1,8 @@
+from datetime import date, timedelta
+
 from app import seed as s
-from app.models import Role
+from app.db import SessionLocal
+from app.models import PriorAuthRequest, Role
 from tests.conftest import auth
 
 PORTLAND_OFFICE = auth(s.USER_PORTLAND_OFFICE, Role.PROVIDER_OFFICE)
@@ -24,6 +27,12 @@ def submission(**overrides) -> dict:
         "clinical_note": "Failed 6 months of conservative therapy.",
     }
     return body | overrides
+
+
+def nth_day(n: int) -> str:
+    """A distinct valid date of service (day 0 is the default). The same member, date and
+    procedure can only be requested once, so tests that need several requests vary the date."""
+    return (date(2026, 7, 1) + timedelta(days=n)).isoformat()
 
 
 def submit(client, headers=PORTLAND_OFFICE, **overrides) -> dict:
@@ -54,3 +63,19 @@ def decide(client, pa_request: dict, outcomes: list[str], headers=NURSE, denial_
 
 def error_codes(response) -> list[tuple[str, str]]:
     return [(detail["field"], detail["code"]) for detail in response.json()["error"]["details"]]
+
+
+def current_version(request_id) -> int:
+    """Read straight from the database, so tests don't add `viewed` events to the audit trail."""
+    with SessionLocal() as session:
+        return session.get_one(PriorAuthRequest, request_id).version
+
+
+def assign(client, request_id, reviewer_user_id, headers=ADMIN, version: int | None = None):
+    """Admin reassignment (or return to the queue, with None), sending the current version."""
+    version = current_version(request_id) if version is None else version
+    return client.put(
+        f"/v1/admin/prior-auth-requests/{request_id}/assignment",
+        json={"reviewer_user_id": str(reviewer_user_id) if reviewer_user_id else None},
+        headers=headers | {"If-Match": f'"{version}"'},
+    )

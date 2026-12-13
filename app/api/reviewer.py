@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, Field
 
-from app.api.common import STANDARD_ERRORS, InputModel, OutputModel, error_responses
+from app.api.common import STANDARD_ERRORS, InputModel, MultiLineText, OutputModel, error_responses
 from app.api.dependencies import Paging, Reader, Reviews
 from app.auth import Principal, require_role
 from app.db import DbSession
@@ -88,7 +88,7 @@ class QueueItemOut(BaseModel):
 class LineDecisionIn(InputModel):
     service_line_id: uuid.UUID
     outcome: LineOutcome
-    denial_reason: str | None = Field(
+    denial_reason: MultiLineText | None = Field(
         None, max_length=4000, description="Required when outcome is `denied`; not allowed otherwise."
     )
 
@@ -103,8 +103,9 @@ class DecisionIn(InputModel):
 @router.get("/queue", response_model=list[QueueItemOut], summary="Requests waiting to be picked up")
 def get_queue(reviewer: ReviewerUser, session: DbSession, page: Paging) -> list[QueueItemOut]:
     """Oldest first. Requests for patients you treat are never shown to you."""
-    queue = session.scalars(queue_query(reviewer).limit(page.limit).offset(page.offset))
-    return [QueueItemOut.of(pa_request) for pa_request in queue]
+    with session.begin():
+        queue = session.scalars(queue_query(reviewer).limit(page.limit).offset(page.offset))
+        return [QueueItemOut.of(pa_request) for pa_request in queue]
 
 
 @router.post(
@@ -113,11 +114,12 @@ def get_queue(reviewer: ReviewerUser, session: DbSession, page: Paging) -> list[
     summary="Pick up the oldest request in the queue",
     responses={204: {"description": "The queue is empty."}},
 )
-def claim_next(reviewer: ReviewerUser, reviews: Reviews):
-    pa_request = reviews.claim_next(reviewer)
-    if pa_request is None:
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-    return ReviewerRequestOut.of(pa_request)
+def claim_next(reviewer: ReviewerUser, session: DbSession, reviews: Reviews):
+    with session.begin():
+        pa_request = reviews.claim_next(reviewer)
+        if pa_request is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return ReviewerRequestOut.of(pa_request)
 
 
 @router.post(
@@ -126,20 +128,28 @@ def claim_next(reviewer: ReviewerUser, reviews: Reviews):
     summary="Pick up a specific request",
     responses=error_responses(404, 409),
 )
-def claim(request_id: uuid.UUID, reviewer: ReviewerUser, reviews: Reviews) -> ReviewerRequestOut:
+def claim(
+    request_id: uuid.UUID, reviewer: ReviewerUser, session: DbSession, reviews: Reviews
+) -> ReviewerRequestOut:
     """Once claimed, the request is yours until you decide it or an admin reassigns it."""
-    return ReviewerRequestOut.of(reviews.claim(reviewer, request_id))
+    with session.begin():
+        return ReviewerRequestOut.of(reviews.claim(reviewer, request_id))
 
 
 @router.get(
     "/prior-auth-requests", response_model=list[ReviewerRequestOut], summary="Requests assigned to me"
 )
 def my_requests(
-    reviewer: ReviewerUser, reader: Reader, page: Paging, status: RequestStatus = RequestStatus.IN_REVIEW
+    reviewer: ReviewerUser,
+    session: DbSession,
+    reader: Reader,
+    page: Paging,
+    status: RequestStatus = RequestStatus.IN_REVIEW,
 ) -> list[ReviewerRequestOut]:
     """Defaults to your open work (`in_review`). Pass a decided status to see your past decisions."""
     mine = RequestFilter(status=status, assigned_reviewer_id=reviewer.user_id)
-    return [ReviewerRequestOut.of(pa_request) for pa_request in reader.list(reviewer, mine, page)]
+    with session.begin():
+        return [ReviewerRequestOut.of(pa_request) for pa_request in reader.list(reviewer, mine, page)]
 
 
 @router.get(
@@ -148,9 +158,12 @@ def my_requests(
     summary="Get a request",
     responses=error_responses(404),
 )
-def get_request(request_id: uuid.UUID, reviewer: ReviewerUser, reader: Reader) -> ReviewerRequestOut:
+def get_request(
+    request_id: uuid.UUID, reviewer: ReviewerUser, session: DbSession, reader: Reader
+) -> ReviewerRequestOut:
     """Visible if it's in the queue (and you don't treat the patient), assigned to you, or decided by you."""
-    return ReviewerRequestOut.of(reader.open(reviewer, request_id))
+    with session.begin():  # commits the audit record of this view
+        return ReviewerRequestOut.of(reader.open(reviewer, request_id))
 
 
 @router.post(
@@ -160,9 +173,13 @@ def get_request(request_id: uuid.UUID, reviewer: ReviewerUser, reader: Reader) -
     responses=error_responses(404, 409, 422),
 )
 def decide(
-    request_id: uuid.UUID, body: DecisionIn, reviewer: ReviewerUser, reviews: Reviews
+    request_id: uuid.UUID, body: DecisionIn, reviewer: ReviewerUser, session: DbSession, reviews: Reviews
 ) -> ReviewerRequestOut:
     """Approve or deny each procedure; every denial needs a reason. The whole decision is
-    recorded at once and is final."""
+    recorded at once and is final.
+
+    If the member's coverage no longer includes the date of service, approvals are refused
+    with `409 coverage_ended`; denials are still accepted."""
     decisions = [decision.to_decision() for decision in body.decisions]
-    return ReviewerRequestOut.of(reviews.decide(reviewer, request_id, decisions))
+    with session.begin():  # the decision, its audit event and the office's notification commit together
+        return ReviewerRequestOut.of(reviews.decide(reviewer, request_id, decisions))

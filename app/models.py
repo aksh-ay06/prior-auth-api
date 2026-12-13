@@ -159,6 +159,10 @@ class PriorAuthRequest(Base):
     decided_at: Mapped[datetime | None]
     idempotency_key: Mapped[str | None]
     payload_fingerprint: Mapped[str | None]
+    # Bumped by every UPDATE (optimistic concurrency); clients see it as the ETag.
+    version: Mapped[int] = mapped_column()
+
+    __mapper_args__ = {"version_id_col": version}
 
     service_lines: Mapped[list["ServiceLine"]] = relationship(
         back_populates="request", order_by="ServiceLine.line_number", lazy="selectin"

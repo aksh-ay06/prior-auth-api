@@ -11,6 +11,7 @@ from tests.helpers import (
     MEMBER_JORDAN,
     NURSE,
     PORTLAND_OFFICE,
+    assign,
     claim,
     decide,
     submit,
@@ -117,11 +118,7 @@ def test_roles_cannot_use_each_others_endpoints(client, path, headers):
 def test_audit_trail_shows_every_step(client):
     pa_request = submit(client)
     claim(client, pa_request["id"])
-    client.put(
-        f"/v1/admin/prior-auth-requests/{pa_request['id']}/assignment",
-        json={"reviewer_user_id": None},
-        headers=ADMIN,
-    )
+    assign(client, pa_request["id"], None)
     pa_request = claim(client, pa_request["id"])
     decide(client, pa_request, ["approved", "approved"])
     member_view(client, pa_request["id"])

@@ -100,6 +100,30 @@ class IdempotencyKeyReused(Conflict):
     code = "idempotency_key_reused"
 
 
+class DuplicateRequest(Conflict):
+    """The member already has a request for the same procedure and date of service."""
+
+    code = "duplicate_request"
+
+
+class PreconditionRequired(ApiError):
+    status_code = 428
+    code = "precondition_required"
+
+
+class StaleVersion(ApiError):
+    """The caller acted on an out-of-date view of the resource (If-Match didn't match)."""
+
+    status_code = 412
+    code = "stale_version"
+
+
+class CoverageEnded(Conflict):
+    """The member's coverage no longer includes the date of service."""
+
+    code = "coverage_ended"
+
+
 class PayloadTooLarge(ApiError):
     status_code = 413
     code = "payload_too_large"

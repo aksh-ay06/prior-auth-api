@@ -13,7 +13,8 @@ router = APIRouter(prefix="/dev", tags=["Development only"])
 
 @router.get("/tokens", summary="Bearer tokens for every seeded user (dev only)")
 def tokens(session: DbSession) -> list[dict]:
-    users = session.scalars(select(User).order_by(User.role, User.display_name))
+    with session.begin():
+        users = session.scalars(select(User).order_by(User.role, User.display_name)).all()
     return [
         {
             "user_id": str(user.id),

@@ -20,15 +20,18 @@ from app.auth import Principal
 from app.clock import Clock
 from app.errors import (
     AlreadyDecided,
+    CoverageEnded,
     FieldError,
     NotAssignedToYou,
     NotClaimable,
     NotFound,
+    StaleVersion,
     ValidationFailed,
 )
 from app.models import LineOutcome, PriorAuthRequest, RequestStatus, Role, User
 from app.services.audit import AuditAction, AuditTrail
 from app.services.conflicts import ensure_reviewer_may_review, treats_member
+from app.services.eligibility import coverage_periods
 from app.services.notifications import NotificationOutbox
 from app.services.visibility import WITH_DISPLAY_RELATIONS
 
@@ -96,22 +99,32 @@ class ReviewService:
 
     # --- Admin reassignment ---------------------------------------------------------------
 
-    def reassign(self, admin: Principal, request_id: uuid.UUID, reviewer_id: uuid.UUID) -> PriorAuthRequest:
+    # Admins act on what they last saw. `seen_version` is the request's version at that time
+    # (sent as If-Match); if anything changed since (another admin reassigned it, a reviewer
+    # claimed it), the change is refused rather than silently overwriting the other one.
+
+    def reassign(
+        self, admin: Principal, request_id: uuid.UUID, reviewer_id: uuid.UUID, seen_version: int
+    ) -> PriorAuthRequest:
         pa_request = self._lock_undecided_request(request_id)
+        _ensure_unchanged_since(pa_request, seen_version)
         previous_reviewer_id = pa_request.assigned_reviewer_id
         reviewer = self._get_reviewer(reviewer_id)
         ensure_reviewer_may_review(self._session, reviewer.clinician_id, pa_request)
         self._assign(pa_request, reviewer.id)
         self._record_assignment_change(admin, pa_request, AuditAction.REASSIGNED, previous_reviewer_id)
+        self._session.flush()  # writes the change and bumps `version` for the response's ETag
         return pa_request
 
-    def return_to_queue(self, admin: Principal, request_id: uuid.UUID) -> PriorAuthRequest:
+    def return_to_queue(self, admin: Principal, request_id: uuid.UUID, seen_version: int) -> PriorAuthRequest:
         pa_request = self._lock_undecided_request(request_id)
+        _ensure_unchanged_since(pa_request, seen_version)
         previous_reviewer_id = pa_request.assigned_reviewer_id
         pa_request.status = RequestStatus.PENDING_REVIEW
         pa_request.assigned_reviewer_id = None
         pa_request.assigned_at = None
         self._record_assignment_change(admin, pa_request, AuditAction.RETURNED_TO_QUEUE, previous_reviewer_id)
+        self._session.flush()
         return pa_request
 
     # --- Decisions ------------------------------------------------------------------------
@@ -130,6 +143,7 @@ class ReviewService:
         errors = _check_decisions(pa_request, decisions)
         if errors:
             raise ValidationFailed(errors)
+        self._ensure_covered_if_approving(pa_request, decisions)
 
         self._apply_decisions(pa_request, reviewer, decisions)
         self._audit.record(
@@ -154,6 +168,30 @@ class ReviewService:
         pa_request.status = overall_status([decision.outcome for decision in decisions])
         pa_request.decided_by_user_id = reviewer.user_id
         pa_request.decided_at = now
+
+    def _ensure_covered_if_approving(
+        self, pa_request: PriorAuthRequest, decisions: list[LineDecision]
+    ) -> None:
+        """Coverage was checked at submission, but it can end while the request waits in the
+        queue. Approving care the member is no longer covered for would be a promise we can't
+        keep, so approvals are refused; denying (with the reason) is still possible, so the
+        request can be closed out."""
+        approved = [i for i, decision in enumerate(decisions) if decision.outcome == LineOutcome.APPROVED]
+        if not approved:
+            return
+        periods = coverage_periods(self._session, pa_request.member_id)
+        if any(period.covers(pa_request.date_of_service) for period in periods):
+            return
+        dos = pa_request.date_of_service.isoformat()
+        message = (
+            f"The member's coverage no longer includes the date of service ({dos}), so this "
+            "procedure can't be approved. Deny it with the reason, or contact eligibility if "
+            "the coverage record is wrong."
+        )
+        raise CoverageEnded(
+            f"The member is not covered on the date of service ({dos}). Approvals are not allowed.",
+            [FieldError(f"decisions[{i}].outcome", CoverageEnded.code, message) for i in approved],
+        )
 
     # --- Helpers --------------------------------------------------------------------------
 
@@ -204,6 +242,15 @@ class ReviewService:
         return (
             pa_request.status == RequestStatus.IN_REVIEW
             and pa_request.assigned_reviewer_id == reviewer.user_id
+        )
+
+
+def _ensure_unchanged_since(pa_request: PriorAuthRequest, seen_version: int) -> None:
+    if pa_request.version != seen_version:
+        raise StaleVersion(
+            f"This request changed after you loaded it (you saw version {seen_version}; it is now "
+            f"version {pa_request.version}). Reload it, check its current assignment, and retry "
+            "with the new ETag in If-Match if the change is still needed."
         )
 
 

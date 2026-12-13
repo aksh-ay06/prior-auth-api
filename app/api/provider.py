@@ -11,15 +11,23 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.api.common import STANDARD_ERRORS, InputModel, OutputModel, error_responses
-from app.api.dependencies import Outbox, Paging, Reader, Submissions
+from app.api.common import (
+    STANDARD_ERRORS,
+    InputModel,
+    MultiLineText,
+    OutputModel,
+    SingleLineText,
+    error_responses,
+)
+from app.api.dependencies import Attempts, Outbox, Paging, Reader, Submissions
 from app.auth import Principal, require_role, try_principal_from_request
 from app.clock import get_clock
-from app.db import SessionLocal
+from app.db import DbSession, RequestSession
 from app.domain.submission_rules import LineDraft, SubmissionDraft
-from app.errors import validation_failed_from_pydantic
+from app.errors import ApiError, validation_failed_from_pydantic
 from app.models import LineOutcome, Notification, PriorAuthRequest, RequestStatus, Role
 from app.services.attempts import AttemptLog, SubmissionContext
 from app.services.notifications import NotificationCursor, NotificationPage
@@ -34,7 +42,7 @@ IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 
 class ServiceLineIn(InputModel):
-    code: str = Field(description="CPT or HCPCS Level II code.", examples=["27447"], max_length=10)
+    code: SingleLineText = Field(description="CPT or HCPCS Level II code.", examples=["27447"], max_length=10)
     units: int = Field(description="Number of units requested.", examples=[1])
     confirm_high_units: bool = Field(
         False,
@@ -44,16 +52,16 @@ class ServiceLineIn(InputModel):
 
 
 class SubmissionIn(InputModel):
-    member_number: str = Field(
+    member_number: SingleLineText = Field(
         description="Member number from the insurance card.", examples=["M100001"], max_length=32
     )
-    diagnosis_code: str = Field(description="ICD-10-CM code.", examples=["M17.11"], max_length=10)
+    diagnosis_code: SingleLineText = Field(description="ICD-10-CM code.", examples=["M17.11"], max_length=10)
     date_of_service: date = Field(
         description="Planned date of service, YYYY-MM-DD. Must be between today (in your "
         "practice's local time zone) and one year from today."
     )
     service_lines: list[ServiceLineIn] = Field(description="One or more procedures (at most 20).")
-    clinical_note: str | None = Field(
+    clinical_note: MultiLineText | None = Field(
         None, description="Optional clinical note for the reviewer.", max_length=20_000
     )
 
@@ -159,17 +167,35 @@ class LogsSchemaRejections(APIRoute):
 
 
 def _log_schema_rejection(http_request: Request, exc: RequestValidationError) -> None:
+    # Runs outside dependency injection (the endpoint never ran), so it has its own session.
+    with RequestSession() as session:
+        try:
+            with session.begin():
+                office = try_principal_from_request(http_request, session)
+        except SQLAlchemyError:
+            logger.exception("could not identify caller of a rejected submission")
+            return  # best effort: never let bookkeeping replace the 422 the office should get
+        if office is None or office.role != Role.PROVIDER_OFFICE:
+            return  # unauthenticated noise isn't a "submission that didn't go through"
+        context = SubmissionContext(office, http_request.headers.get(IDEMPOTENCY_HEADER))
+        attempts = AttemptLog(session, get_clock())
+        _record_rejected_attempt(session, attempts, context, validation_failed_from_pydantic(exc))
+
+
+def _record_rejected_attempt(
+    session: Session, attempts: AttemptLog, context: SubmissionContext, rejection: ApiError
+) -> None:
+    """Commit the rejection to the support log in a transaction of its own: the submission's
+    transaction has already been rolled back.
+
+    Best effort: if this write fails (e.g. the database is struggling), the office must still
+    get the real rejection, not a 500 caused by our bookkeeping. The failure is logged with
+    the correlation ID so the gap in the support log is itself traceable."""
     try:
-        with SessionLocal() as session:
-            office = try_principal_from_request(http_request, session)
+        with session.begin():
+            attempts.stage_rejected(context, rejection.status_code, rejection.details)
     except SQLAlchemyError:
-        logger.exception("could not identify caller of a rejected submission")
-        return  # best effort: never let bookkeeping replace the 422 the office should get
-    if office is None or office.role != Role.PROVIDER_OFFICE:
-        return  # unauthenticated noise isn't a "submission that didn't go through"
-    context = SubmissionContext(office, http_request.headers.get(IDEMPOTENCY_HEADER))
-    rejection = validation_failed_from_pydantic(exc)
-    AttemptLog(SessionLocal, get_clock()).record_rejection(context, rejection.status_code, rejection.details)
+        logger.exception("could not record rejected submission attempt")
 
 
 submission_router = APIRouter(route_class=LogsSchemaRejections)
@@ -191,10 +217,12 @@ submission_router = APIRouter(route_class=LogsSchemaRejections)
 def submit_request(
     body: SubmissionIn,
     office: OfficeUser,
+    session: DbSession,
     submissions: Submissions,
+    attempts: Attempts,
     response: Response,
     idempotency_key: Annotated[
-        str | None,
+        SingleLineText | None,
         Header(
             alias=IDEMPOTENCY_HEADER,
             max_length=128,
@@ -205,11 +233,21 @@ def submit_request(
 ) -> RequestOut:
     """Validation reports every problem at once in `error.details`, each with the `field`
     to fix and a stable `code`. Every attempt, accepted or rejected, is logged with the
-    `X-Correlation-ID` returned in the response so support can trace it."""
-    result = submissions.submit(SubmissionContext(office, idempotency_key), body.to_draft())
+    `X-Correlation-ID` returned in the response so support can trace it.
+
+    A request for a procedure the member already has a request for on the same date of
+    service (open or decided) is rejected with `409 duplicate_request`."""
+    context = SubmissionContext(office, idempotency_key)
+    try:
+        with session.begin():
+            result = submissions.submit(context, body.to_draft())
+            out = RequestOut.of(result.pa_request)
+    except ApiError as rejection:
+        _record_rejected_attempt(session, attempts, context, rejection)
+        raise
     if not result.created:
         response.status_code = status.HTTP_200_OK
-    return RequestOut.of(result.pa_request)
+    return out
 
 
 # --- Reading ------------------------------------------------------------------------------
@@ -220,11 +258,11 @@ router.include_router(submission_router)
 
 @router.get("/prior-auth-requests", response_model=list[RequestOut], summary="List your practice's requests")
 def list_requests(
-    office: OfficeUser, reader: Reader, page: Paging, status: RequestStatus | None = None
+    office: OfficeUser, session: DbSession, reader: Reader, page: Paging, status: RequestStatus | None = None
 ) -> list[RequestOut]:
-    return [
-        RequestOut.of(pa_request) for pa_request in reader.list(office, RequestFilter(status=status), page)
-    ]
+    with session.begin():
+        requests = reader.list(office, RequestFilter(status=status), page)
+        return [RequestOut.of(pa_request) for pa_request in requests]
 
 
 @router.get(
@@ -233,18 +271,21 @@ def list_requests(
     summary="Get one of your practice's requests",
     responses=error_responses(404),
 )
-def get_request(request_id: uuid.UUID, office: OfficeUser, reader: Reader) -> RequestOut:
-    return RequestOut.of(reader.open(office, request_id))
+def get_request(request_id: uuid.UUID, office: OfficeUser, session: DbSession, reader: Reader) -> RequestOut:
+    with session.begin():  # commits the audit record of this view
+        return RequestOut.of(reader.open(office, request_id))
 
 
 @router.get("/notifications", response_model=NotificationPageOut, summary="Poll for decision notifications")
 def list_notifications(
     office: OfficeUser,
+    session: DbSession,
     outbox: Outbox,
     cursor: Annotated[str | None, Query(description="`next_cursor` from your previous poll.")] = None,
     limit: Annotated[int, Query(ge=1, le=100, description="Maximum notifications to return.")] = 50,
 ) -> NotificationPageOut:
     """Your practice's events in commit order, delivered at least once: process them, then
     store `next_cursor`. An empty page returns the same cursor, so you can poll in a loop."""
-    page = outbox.after(office.require_practice_id(), NotificationCursor.decode(cursor), limit)
-    return NotificationPageOut.of(page)
+    position = NotificationCursor.decode(cursor)
+    with session.begin():
+        return NotificationPageOut.of(outbox.after(office.require_practice_id(), position, limit))

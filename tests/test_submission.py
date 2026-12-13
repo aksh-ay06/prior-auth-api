@@ -188,7 +188,7 @@ def test_concurrent_retries_with_the_same_key_create_one_request(clock):
     def submit_once(_):
         with SessionLocal.begin() as session:
             service = SubmissionService(
-                session, clock, AuditTrail(session, clock), AttemptLog(SessionLocal, clock)
+                session, clock, AuditTrail(session, clock), AttemptLog(session, clock)
             )
             result = service.submit(SubmissionContext(office, "race-key"), draft)
             return result.pa_request.id, result.created

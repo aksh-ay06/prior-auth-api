@@ -48,6 +48,16 @@ header when submitting. Retrying with the same key and body returns
 the original request (HTTP 200) instead of creating a duplicate; reusing a key with a
 different body returns `409 idempotency_key_reused`.
 
+## Duplicates
+A member can have one request per procedure and date of service. Submitting a procedure that
+already has a request on that date (open or decided) returns `409 duplicate_request`, with one
+entry in `details` per duplicated procedure. To challenge a denial, file an appeal.
+
+## Concurrent changes
+Admin views of a request carry its `version`, also sent as an `ETag`. Reassigning a request
+requires that value in `If-Match`; if the request changed since you loaded it, you get
+`412 stale_version` instead of overwriting someone else's change.
+
 ## Request lifecycle
 `pending_review` → `in_review` → `approved` | `denied` | `partially_approved`. Decisions are final.
 """
@@ -81,7 +91,8 @@ def create_app() -> FastAPI:
     def readiness(session: DbSession):
         """Can serve traffic right now. Load balancers stop routing here while it fails."""
         try:
-            session.execute(text("SELECT 1"))
+            with session.begin():
+                session.execute(text("SELECT 1"))
         except SQLAlchemyError:
             return JSONResponse({"status": "unavailable", "database": "unreachable"}, status_code=503)
         return {"status": "ready"}

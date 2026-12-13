@@ -4,8 +4,10 @@ defence that turns any unexpected exception into the standard error envelope."""
 import logging
 import re
 import time
+import traceback
 import uuid
 
+from sqlalchemy.exc import DBAPIError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -45,11 +47,32 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             )
         try:
             return await call_next(request)
+        except DBAPIError as exc:
+            _log_database_error(exc)
+            return error_response(
+                InternalError("Something went wrong on our side. Quote the correlation ID to support.")
+            )
         except Exception:
             logger.exception("unhandled error")
             return error_response(
                 InternalError("Something went wrong on our side. Quote the correlation ID to support.")
             )
+
+
+def _log_database_error(exc: DBAPIError) -> None:
+    """The database's own error message can quote the offending value (e.g. `invalid input
+    syntax for type integer: "<the value>"`), and that value may be PHI. So log what's needed
+    to find the bug (error class, SQLSTATE, the SQL with placeholders, and where it was raised)
+    but not the message. Bound parameters are already hidden by the engine."""
+    logger.error(
+        "unhandled database error",
+        extra={
+            "error_type": type(exc.orig).__name__,
+            "sqlstate": getattr(exc.orig, "sqlstate", None),
+            "statement": exc.statement,
+            "stack": "".join(traceback.format_tb(exc.__traceback__)),
+        },
+    )
 
 
 def _correlation_id_from(request: Request) -> str:

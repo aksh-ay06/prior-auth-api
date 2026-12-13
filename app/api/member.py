@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from app.api.common import STANDARD_ERRORS, error_responses
 from app.api.dependencies import Paging, Reader
 from app.auth import Principal, require_role
+from app.db import DbSession
 from app.models import PriorAuthRequest, Role, ServiceLine
 from app.services.visibility import RequestFilter
 
@@ -77,8 +78,11 @@ class MemberRequestOut(BaseModel):
 
 
 @router.get("/prior-auth-requests", response_model=list[MemberRequestOut], summary="List my requests")
-def list_my_requests(member: MemberUser, reader: Reader, page: Paging) -> list[MemberRequestOut]:
-    return [MemberRequestOut.of(pa_request) for pa_request in reader.list(member, RequestFilter(), page)]
+def list_my_requests(
+    member: MemberUser, session: DbSession, reader: Reader, page: Paging
+) -> list[MemberRequestOut]:
+    with session.begin():
+        return [MemberRequestOut.of(pa_request) for pa_request in reader.list(member, RequestFilter(), page)]
 
 
 @router.get(
@@ -87,5 +91,8 @@ def list_my_requests(member: MemberUser, reader: Reader, page: Paging) -> list[M
     summary="Get one of my requests",
     responses=error_responses(404),
 )
-def get_my_request(request_id: uuid.UUID, member: MemberUser, reader: Reader) -> MemberRequestOut:
-    return MemberRequestOut.of(reader.open(member, request_id))
+def get_my_request(
+    request_id: uuid.UUID, member: MemberUser, session: DbSession, reader: Reader
+) -> MemberRequestOut:
+    with session.begin():  # commits the audit record of this view
+        return MemberRequestOut.of(reader.open(member, request_id))

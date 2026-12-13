@@ -237,7 +237,17 @@ The layers, top to bottom:
 - **Domain** holds the business rules as plain functions over plain data, with no I/O.
 - **PostgreSQL** is the system of record *and* the last line of defence for invariants.
 
-**Unit of work per HTTP request.** A request opens one transaction. The session dependency commits it after the endpoint returns successfully and rolls it back if anything raised. So a state change, its audit event and its notification always commit **together or not at all**, and services can be composed without each committing on its own.
+**Transactions are opened, and committed, by the endpoint.** Each request gets one session, shared by the endpoint and every service it uses, and that session is created with `autobegin=False`: it refuses to touch the database until code opens a transaction explicitly. So every endpoint reads like this:
+
+```python
+with session.begin():           # BEGIN
+    pa_request = reviews.decide(reviewer, request_id, decisions)
+    out = ReviewerRequestOut.of(pa_request)
+                                # COMMIT here (ROLLBACK if anything raised)
+return out                      # the response only exists after the commit succeeded
+```
+
+Services only stage changes, so a state change, its audit event and its notification commit **together or not at all**. Nothing commits implicitly: no dependency teardown, no commit hidden in a service, and anything not inside the block can't reach the database at all. Where an endpoint needs a second transaction (recording a rejected submission after the first one rolled back, §10), it's a second `with session.begin():`, in plain sight.
 
 **Deployment.**
 
@@ -392,6 +402,18 @@ sequenceDiagram
 - A fingerprint of the normalized body stops a key from being reused for a different request.
 - The `(practice_id, idempotency_key)` unique index is what actually guarantees one request per key. Application logic only decides what to say about it.
 
+### Duplicate requests, with or without a key
+
+The key is optional, so it can't be the only guard. A member can have **one request per procedure and date of service**, whatever that request's status:
+
+- **Open** (queued or in review): the office should follow the existing request. A second one would split the reviewer's work and could produce two different answers.
+- **Decided:** decisions are final. A denial is challenged through an appeal, not by resubmitting until a different reviewer approves it.
+- A genuinely separate episode of care has a different date of service, and is accepted.
+
+The check spans practices (two practices requesting the same procedure for the same patient on the same day is the classic duplicate). The error names the existing request only if it belongs to the submitting practice; otherwise it says "submitted by another practice" and discloses nothing else. The answer is `409 duplicate_request`, with one `details` entry per duplicated procedure.
+
+Two identical submissions arriving at the same moment must not both pass the check, so the service takes a `FOR NO KEY UPDATE` lock on the member row first. That serializes submissions *for one member* only, and doesn't block the foreign-key checks of other inserts. After the lock, it looks the idempotency key up again: a concurrent retry with the same key may have committed while it waited, and that is a replay, not a duplicate.
+
 ---
 
 ## 7. Reviewing: ownership, conflicts of interest, final decisions
@@ -428,11 +450,22 @@ It's one SQL condition, used both as a **filter** (the queue never shows conflic
 - Every denial needs a non-blank reason; approvals may not carry one.
 - The request status is derived from the lines: all approved → `approved`, all denied → `denied`, otherwise `partially_approved`.
 - Each line records its own decider and timestamp, as does the request.
+- **Coverage is checked again at decision time.** It was valid at submission, but it can end while the request waits in the queue. If the date of service is no longer covered, approvals are refused with `409 coverage_ended` (one `details` entry per approved line). Denying is still allowed, so the reviewer can close the request with the reason. Whether the business would rather hold such requests, or route them to eligibility first, is a question for the UM team (§16).
 - **Final means final:** triggers reject any later UPDATE or DELETE of a decided request or line. Appeals are a separate process.
 
 ### Admin hand-offs
 
 `PUT /v1/admin/prior-auth-requests/{id}/assignment` takes a reviewer ID (reassign, with the conflict check) or `null`. `null` returns the request to the queue, for example when the reviewer is out sick. That second option isn't in the brief, but "admins keep the work moving" seemed to cover it.
+
+**Two admins, one request.** Admins act on what they saw on screen. If two of them load the same request and each reassigns it, the second must not silently overwrite the first. So requests carry a `version`, which the ORM increments on every UPDATE (claims, decisions and reassignments alike). The admin view returns it in the body and as an `ETag`, and the assignment call **requires** it back as `If-Match`:
+
+| Situation | Answer |
+|---|---|
+| `If-Match` matches the current version | 200, with the new `ETag` |
+| The request changed since it was loaded (another admin, or a reviewer's claim) | `412 stale_version`: reload, check, retry if still needed |
+| No `If-Match` | `428 precondition_required` |
+
+The row lock still serializes the two writes; the version tells the second admin that their view was out of date.
 
 ---
 
@@ -492,7 +525,9 @@ CONSTRAINT denial_has_reason CHECK (
 
 - **Access logging:** opening a request writes a `request.viewed` event, since you must be able to say who looked at a patient's information. Reading an audit trail is itself logged as a view.
 - **Minimum necessary:** scoped reads and per-audience schemas (§8).
-- **No PHI in logs or support records:** logs carry IDs, route templates and status codes only. Submission attempts store the errors we returned, never the submitted body.
+- **No PHI in logs or support records:** logs carry IDs, route templates and status codes only. Submission attempts store the errors we returned, never the submitted body. Two things keep request data out of error logs too:
+  - **Bad input never reaches the database.** Every free-text field (and the idempotency key and search filters) rejects control characters and lone surrogates up front with `422 control_character` naming the field. A NUL in a clinical note used to pass validation, fail in the database driver, and come back as a 500.
+  - **Database errors are logged without data.** The engine runs with `hide_parameters=True`, so bound values never appear in SQLAlchemy's exception text. PostgreSQL's own message can still quote a bad value (`invalid input syntax for type integer: "…"`), so the last-resort handler logs a database error as its class, SQLSTATE, SQL (with placeholders) and stack frames, never its message.
 
 ---
 
@@ -502,10 +537,10 @@ When an office calls, support needs to know what happened **without asking them 
 
 1. **Every response carries `X-Correlation-ID`**, also included in every error body. Partners can send their own so both sides search for the same value.
 2. **Every call to the submission endpoint is logged** in `submission_attempts` (accepted, rejected or idempotent replay): who, when, practice, idempotency key, HTTP status, and the exact errors returned.
-3. That includes requests rejected **before the endpoint runs** (malformed JSON, missing fields). A custom route class, `LogsSchemaRejections`, catches the validation failure, logs it, and re-raises.
+3. That includes requests rejected **before the endpoint runs** (malformed JSON, missing fields). A custom route class, `LogsSchemaRejections`, catches the validation failure, logs it, and re-raises. It runs outside dependency injection, so it opens its own session, then records the rejection through the same function the endpoint uses.
 4. Support searches with `GET /v1/admin/submission-attempts?correlation_id=…`, or by practice and time window.
 
-Logging a rejection uses its own transaction, because the request's transaction is being rolled back. It's also **best effort**: if that write fails, the office still gets its 422. The bookkeeping must never replace the answer (§13).
+Logging a rejection uses a second transaction, opened by the endpoint after the submission's transaction has rolled back (`_record_rejected_attempt` in `api/provider.py`); the service itself never commits. It's also **best effort**: if that write fails, the office still gets its 422 or 409. The bookkeeping must never replace the answer (§13).
 
 ---
 
@@ -515,8 +550,9 @@ Logging a rejection uses its own transaction, because the request's transaction 
 
 - **OpenAPI** at `/docs` and `/openapi.json`, with field descriptions, examples, documented error responses and a written overview (authentication, errors, correlation IDs, retries, lifecycle).
 - **One error envelope for everything:** validation, auth, conflicts, outages, even unexpected crashes. Clients branch on `error.code` (stable) and show `error.message` (may be reworded).
-- **Documented error codes**, each its own class in `app/errors.py`: `validation_failed`, `unauthenticated`, `forbidden`, `not_found`, `not_claimable`, `not_assigned_to_you`, `already_decided`, `reviewer_conflict_of_interest`, `idempotency_key_reused`, `payload_too_large`, `temporarily_unavailable`, `internal_error`.
-- **A retry contract:** `503 temporarily_unavailable` + `Retry-After` means "retry with backoff". `Idempotency-Key` makes retrying a submission safe.
+- **Documented error codes**, each its own class in `app/errors.py`: `validation_failed`, `unauthenticated`, `forbidden`, `not_found`, `not_claimable`, `not_assigned_to_you`, `already_decided`, `reviewer_conflict_of_interest`, `idempotency_key_reused`, `duplicate_request`, `coverage_ended`, `stale_version`, `precondition_required`, `payload_too_large`, `temporarily_unavailable`, `internal_error`.
+- **A retry contract:** `503 temporarily_unavailable` + `Retry-After` means "retry with backoff". `Idempotency-Key` makes retrying a submission safe. Without a key, a blind retry of a submission that did commit gets `409 duplicate_request` naming the original, so it still can't create a second request.
+- **Optimistic concurrency where people race:** admin reassignment takes `If-Match` with the request's `ETag` (§7).
 - **Versioned paths** (`/v1`), so breaking changes go to `/v2` while `/v1` keeps working.
 
 ---
@@ -595,7 +631,7 @@ X-Correlation-ID: …
 {"error": {"code": "temporarily_unavailable", "message": "…Retry shortly.", "correlation_id": "…", "details": []}}
 ```
 
-Other database errors are bugs and stay 500s. A last-resort handler turns *any* unexpected exception into the same envelope, still with the correlation ID, so even a crash is traceable.
+Other database errors are bugs and stay 500s. A last-resort handler turns *any* unexpected exception into the same envelope, still with the correlation ID, so even a crash is traceable. Bad input is not a bug: it's rejected with a 422 before it gets near the database (§9).
 
 ### Liveness is not readiness
 
@@ -645,7 +681,7 @@ app/
     reviewer.py         queue, claim, decide
     admin.py            search, audit trail, reassignment, support, workload
     dependencies.py     wiring: builds services from the request's session and clock
-    common.py           shared base models and OpenAPI error docs
+    common.py           shared base models, safe text types, OpenAPI error docs
     dev.py              fake identity service (dev only)
   domain/               Pure business rules, no I/O
     submission_rules.py every submission rule; the file the UM team's changes land in
@@ -654,13 +690,14 @@ app/
     submissions.py      SubmissionService (validate → build → insert → audit, or replay)
     review.py           ReviewService (claim, claim-next, reassign, return, decide)
     conflicts.py        the conflict-of-interest rule
+    eligibility.py      the member's coverage periods (submission and decision)
     visibility.py       who can see which requests; RequestReader
     audit.py            AuditTrail
     attempts.py         support log of submission attempts
     notifications.py    outbox + commit-ordered cursor
     oversight.py        admin read models (attempt search, workload)
   auth.py               token → Principal; role guard per router
-  db.py                 engine with failure budgets; unit-of-work session
+  db.py                 engine with failure budgets; request session (explicit transactions)
   errors.py             error catalogue + envelope + transient-failure mapping
   middleware.py         correlation ID, JSON request log, size limit, last-resort errors
   models.py             ORM mappings
@@ -671,6 +708,7 @@ tests/                  unit, integration and fault-injection tests
 **Design principles applied throughout:**
 
 - **Dependencies point inward.** The domain imports nothing from the web or database layers, and services don't import FastAPI.
+- **Explicit transactions.** Endpoints open and commit them with `with session.begin():`; services only stage changes.
 - **Explicit collaborators.** Services receive their session, clock and collaborators through constructors, wired in one place (`api/dependencies.py`). Nothing reaches for globals.
 - **An injected clock.** All "now" and "today" logic goes through `Clock`, so tests pin time, including time-zone edge cases.
 - **Names say what happens.** `RequestReader.open()` is documented as logging an audit view; a read with a hidden write would not be.
@@ -680,14 +718,14 @@ tests/                  unit, integration and fault-injection tests
 
 ## 15. Testing strategy
 
-**120 tests** in 6 files, run against a real Postgres (the database is where many guarantees live, so mocking it would test the wrong thing).
+**152 tests** in 9 files, run against a real Postgres (the database is where many guarantees live, so mocking it would test the wrong thing).
 
 | Layer | What it covers |
 |---|---|
 | Domain unit tests (`test_submission_rules.py`) | Every rule and threshold, code formats, leap days. No database; milliseconds. |
-| API integration (`test_submission.py`, `test_review.py`, `test_visibility_and_audit.py`) | Each requirement end to end through HTTP: validation messages, time zones, idempotency, claiming, conflicts, decisions, scoping, the audit trail. |
+| API integration (`test_submission.py`, `test_review.py`, `test_visibility_and_audit.py`, `test_duplicate_requests.py`, `test_concurrent_admin_changes.py`, `test_input_safety.py`) | Each requirement end to end through HTTP: validation messages, time zones, idempotency, duplicates, claiming, conflicts, decisions (including coverage that ended in the queue), stale admin views, control characters, scoping, the audit trail. |
 | Database guarantees | Raw SQL that **bypasses the application** to prove the constraints and triggers hold on their own. |
-| Concurrency | 8 workers racing `claim-next`; 6 racing idempotent retries. |
+| Concurrency | 8 workers racing `claim-next`; 6 racing idempotent retries; 6 racing identical submissions without a key; two admins reassigning from the same view. |
 | Fault injection (`test_resilience.py`) | Outages, lock contention, partial failures, crashes, oversized input, out-of-order commits, N+1, concurrent seeding. |
 | Schema drift (`test_schema_sync.py`) | The ORM and the migrated database agree on every column and its nullability. |
 
@@ -736,6 +774,13 @@ The brief asked for anything unclear or contradictory to be called out. Here is 
 25. **Identity:** tokens carry user ID and role (faked with HS256 JWTs); the role claim must match our user record.
 26. **Notifications are polled, at-least-once, in commit order;** webhooks are future work.
 27. **The API is unreleased,** so changing notifications from `after_id` to `cursor` needed no versioning; after release it would.
+
+**Data integrity under retries and concurrency**
+
+28. **One request per member, procedure and date of service,** open or decided, across practices. Resubmitting a denial is not a substitute for an appeal; a new episode of care has a new date. Other practices' requests are counted but not disclosed.
+29. **Coverage is re-checked when deciding.** If it ended, approvals are refused and denials allowed. *Question for the business:* should such requests instead be held, or sent to eligibility before a reviewer sees them?
+30. **Admin reassignment requires `If-Match`.** Reviewers' claims and decisions don't: ownership and the row lock already make them safe, and they act on their own work rather than on someone else's.
+31. **Free text rejects control characters** (tabs and line breaks are allowed in notes and denial reasons). Nothing a person would type is lost; NULs and escape sequences are almost always corrupted input.
 
 ---
 

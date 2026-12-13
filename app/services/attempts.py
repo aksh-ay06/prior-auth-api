@@ -5,20 +5,16 @@ practice, time or correlation ID. Only the errors we returned are stored, never 
 submitted body: it's PHI, and support doesn't need it to explain a rejection.
 """
 
-import logging
 import uuid
 from dataclasses import asdict, dataclass
 
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from app.auth import Principal
 from app.clock import Clock
 from app.errors import FieldError
 from app.models import AttemptOutcome, SubmissionAttempt
 from app.request_context import correlation_id_var
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -30,30 +26,24 @@ class SubmissionContext:
 
 
 class AttemptLog:
-    def __init__(self, session_factory: sessionmaker[Session], clock: Clock):
-        self._session_factory = session_factory
+    """Stages attempt records in the caller's session; the caller's transaction commits them.
+
+    Accepted and replayed attempts commit with the request they describe. A rejected attempt
+    must be staged in a *new* transaction, after the rejected one was rolled back (see the
+    submission endpoint)."""
+
+    def __init__(self, session: Session, clock: Clock):
+        self._session = session
         self._clock = clock
 
-    def stage_accepted(self, session: Session, context: SubmissionContext, request_id: uuid.UUID) -> None:
-        """Add to the caller's transaction, so it commits with the new request."""
-        session.add(self._attempt(context, AttemptOutcome.ACCEPTED, 201, request_id=request_id))
+    def stage_accepted(self, context: SubmissionContext, request_id: uuid.UUID) -> None:
+        self._session.add(self._attempt(context, AttemptOutcome.ACCEPTED, 201, request_id=request_id))
 
-    def stage_replayed(self, session: Session, context: SubmissionContext, request_id: uuid.UUID) -> None:
-        session.add(self._attempt(context, AttemptOutcome.REPLAYED, 200, request_id=request_id))
+    def stage_replayed(self, context: SubmissionContext, request_id: uuid.UUID) -> None:
+        self._session.add(self._attempt(context, AttemptOutcome.REPLAYED, 200, request_id=request_id))
 
-    def record_rejection(
-        self, context: SubmissionContext, http_status: int, errors: list[FieldError]
-    ) -> None:
-        """Save in its own transaction: the caller's is about to be rolled back.
-
-        Best effort: if this write fails (e.g. the database is struggling), the office must
-        still get the real rejection, not a 500 caused by our bookkeeping. The failure is
-        logged with the correlation ID so the gap in the support log is itself traceable."""
-        try:
-            with self._session_factory.begin() as session:
-                session.add(self._attempt(context, AttemptOutcome.REJECTED, http_status, errors=errors))
-        except SQLAlchemyError:
-            logger.exception("could not record rejected submission attempt")
+    def stage_rejected(self, context: SubmissionContext, http_status: int, errors: list[FieldError]) -> None:
+        self._session.add(self._attempt(context, AttemptOutcome.REJECTED, http_status, errors=errors))
 
     def _attempt(
         self,

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.exc import InvalidRequestError, OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app import seed as s
@@ -17,7 +18,7 @@ from app.api.dependencies import get_attempt_log, get_request_reader
 from app.db import SessionLocal, build_engine, engine, get_session
 from app.main import app
 from app.services.attempts import AttemptLog
-from tests.helpers import NURSE, PORTLAND_OFFICE, SUBMISSIONS, claim, error_codes, submission, submit
+from tests.helpers import NURSE, PORTLAND_OFFICE, SUBMISSIONS, claim, error_codes, nth_day, submission, submit
 
 UNREACHABLE = build_engine("postgresql+psycopg://nobody:nothing@127.0.0.1:1/nowhere")
 UnreachableSession = sessionmaker(bind=UNREACHABLE)
@@ -91,8 +92,13 @@ def test_the_request_can_be_claimed_once_the_lock_is_released(client):
 # --- Partial failures -----------------------------------------------------------------------
 
 
+class UnwritableAttemptLog(AttemptLog):
+    def stage_rejected(self, *_):
+        raise OperationalError("INSERT INTO submission_attempts ...", {}, Exception("disk full"))
+
+
 def test_support_log_outage_does_not_mask_the_offices_rejection(client, clock):
-    app.dependency_overrides[get_attempt_log] = lambda: AttemptLog(UnreachableSession, clock)
+    app.dependency_overrides[get_attempt_log] = lambda: UnwritableAttemptLog(None, clock)
     response = client.post(
         SUBMISSIONS, json=submission(date_of_service="2020-01-01"), headers=PORTLAND_OFFICE
     )
@@ -179,8 +185,8 @@ def _statements_to_list_requests(client) -> int:
 def test_listing_requests_costs_the_same_number_of_queries_for_any_page_size(client):
     submit(client)
     with_one = _statements_to_list_requests(client)
-    for _ in range(4):
-        submit(client)
+    for day in range(1, 5):
+        submit(client, date_of_service=nth_day(day))
     assert _statements_to_list_requests(client) == with_one
 
 
@@ -198,3 +204,28 @@ def test_concurrent_seeders_seed_exactly_once(client):
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(run_seed, range(4)))
     assert sorted(results) == [False, False, False, True]
+
+
+# --- Transactions are explicit --------------------------------------------------------------
+
+
+def test_a_request_session_cannot_touch_the_database_outside_an_explicit_transaction():
+    """Endpoints must open `with session.begin():`, so the commit point is always in view."""
+    session = next(get_session())
+    with pytest.raises(InvalidRequestError):
+        session.execute(text("SELECT 1"))
+    session.close()
+
+
+def test_a_rejected_submission_leaves_nothing_behind_but_its_support_record(client):
+    submit(client)
+    with engine.connect() as connection:
+        requests_before = connection.scalar(text("SELECT count(*) FROM prior_auth_requests"))
+        audit_before = connection.scalar(text("SELECT count(*) FROM audit_events"))
+    response = client.post(SUBMISSIONS, json=submission(), headers=PORTLAND_OFFICE)  # a duplicate
+    assert response.status_code == 409
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM prior_auth_requests")) == requests_before
+        assert connection.scalar(text("SELECT count(*) FROM audit_events")) == audit_before
+        outcomes = connection.scalars(text("SELECT outcome FROM submission_attempts ORDER BY id")).all()
+    assert outcomes == ["accepted", "rejected"]

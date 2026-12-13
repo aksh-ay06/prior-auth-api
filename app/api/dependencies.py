@@ -1,14 +1,15 @@
 """Wiring: builds each service from the per-request session and clock.
 
 Endpoints depend on these instead of assembling services themselves, so a service's
-collaborators can change without touching any route."""
+collaborators can change without touching any route. Services only stage changes in the
+shared session; the endpoint decides where the transaction begins and commits."""
 
 from typing import Annotated
 
 from fastapi import Depends, Query
 
 from app.clock import Clock, get_clock
-from app.db import DbSession, SessionLocal
+from app.db import DbSession
 from app.services.attempts import AttemptLog
 from app.services.audit import AuditTrail
 from app.services.notifications import NotificationOutbox
@@ -28,15 +29,18 @@ def get_audit_trail(session: DbSession, clock: AppClock) -> AuditTrail:
 Audit = Annotated[AuditTrail, Depends(get_audit_trail)]
 
 
-def get_attempt_log(clock: AppClock) -> AttemptLog:
-    return AttemptLog(SessionLocal, clock)
+def get_attempt_log(session: DbSession, clock: AppClock) -> AttemptLog:
+    return AttemptLog(session, clock)
+
+
+Attempts = Annotated[AttemptLog, Depends(get_attempt_log)]
 
 
 def get_submission_service(
     session: DbSession,
     clock: AppClock,
     audit: Audit,
-    attempts: Annotated[AttemptLog, Depends(get_attempt_log)],
+    attempts: Attempts,
 ) -> SubmissionService:
     return SubmissionService(session, clock, audit, attempts)
 
